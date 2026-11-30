@@ -36,7 +36,7 @@ use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::ValueType;
-use databend_common_expression::types::variant::cast_scalar_to_variant;
+use databend_common_expression::types::variant::try_cast_scalar_to_variant;
 use databend_common_expression::types::*;
 use jiff::tz::TimeZone;
 use jsonb::OwnedJsonb;
@@ -126,7 +126,7 @@ where
                 continue;
             }
             let mut val = vec![];
-            cast_scalar_to_variant(v.as_ref(), &tz, &mut val, None);
+            try_cast_scalar_to_variant(v.as_ref(), &tz, &mut val, None)?;
             items.push(val);
         }
         let owned_jsonb = OwnedJsonb::build_array(items.iter().map(|v| RawJsonb::new(v)))

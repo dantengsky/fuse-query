@@ -395,7 +395,7 @@ fn build_plans_for_node(
 struct KeyPathMatchInfo {
     // segments: name-only path segments until the first array index.
     segments: Vec<String>,
-    // name_positions: positions of Name/QuotedName in original key paths.
+    // name_positions: positions of Name in original key paths.
     name_positions: Vec<usize>,
     // has_index: any array index forces extraction from parent instead of trie match.
     has_index: bool,
@@ -410,7 +410,7 @@ fn key_paths_match_info(key_paths: &OwnedKeyPaths) -> KeyPathMatchInfo {
             OwnedKeyPath::Index(_) => {
                 has_index = true;
             }
-            OwnedKeyPath::Name(name) | OwnedKeyPath::QuotedName(name) => {
+            OwnedKeyPath::Name(name) => {
                 if has_index {
                     continue;
                 }

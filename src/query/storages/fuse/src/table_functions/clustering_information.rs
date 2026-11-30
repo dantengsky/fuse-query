@@ -433,7 +433,13 @@ fn build_block<A: Serialize>(info: ClusteringStatisticsWrapper<A>) -> Result<Dat
             BlockEntry::new_const_column_arg::<StringType>(info.cluster_type, 1),
             BlockEntry::new_const_column_arg::<TimestampType>(info.timestamp, 1),
             BlockEntry::new_const_column_arg::<VariantType>(
-                JsonbValue::from(serde_json::to_value(&info.info)?).to_vec(),
+                JsonbValue::from(serde_json::to_value(&info.info)?)
+                    .to_vec()
+                    .map_err(|e| {
+                        ErrorCode::Internal(format!(
+                            "failed to encode clustering information as jsonb: {e:?}"
+                        ))
+                    })?,
                 1,
             ),
         ],

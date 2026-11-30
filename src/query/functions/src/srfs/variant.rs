@@ -603,7 +603,9 @@ fn jaq_val_to_jsonb(val: &Val) -> Result<Vec<u8>> {
             return Ok(owned_jsonb.to_vec());
         }
     };
-    jsonb_value.write_to_vec(&mut buf);
+    jsonb_value
+        .write_to_vec(&mut buf)
+        .map_err(|e| ErrorCode::BadArguments(format!("failed to encode json value: {e:?}")))?;
     Ok(buf)
 }
 

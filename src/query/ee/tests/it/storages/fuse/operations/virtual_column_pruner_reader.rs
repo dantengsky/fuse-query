@@ -262,7 +262,7 @@ fn format_virtual_column_name(source: &str, key_paths: &OwnedKeyPaths) -> String
             OwnedKeyPath::Index(idx) => {
                 name.push_str(&idx.to_string());
             }
-            OwnedKeyPath::Name(key) | OwnedKeyPath::QuotedName(key) => {
+            OwnedKeyPath::Name(key) => {
                 name.push('\'');
                 name.push_str(key);
                 name.push('\'');
