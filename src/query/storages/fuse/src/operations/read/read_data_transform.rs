@@ -49,6 +49,7 @@ pub struct ReadDataTransform {
     scan_id: IndexType,
     context: Arc<dyn TableContext>,
     runtime_scan_filters: RuntimeScanFilters,
+    replay_reader: bool,
 }
 
 impl ReadDataTransform {
@@ -59,6 +60,7 @@ impl ReadDataTransform {
         table_schema: Arc<TableSchema>,
         block_reader: Arc<BlockReader>,
         read_block_context: Arc<ReadBlockContext>,
+        replay_reader: bool,
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
     ) -> Result<ProcessorPtr> {
@@ -75,6 +77,7 @@ impl ReadDataTransform {
                 scan_id,
                 context: ctx,
                 runtime_scan_filters,
+                replay_reader,
             },
         )))
     }
@@ -215,6 +218,9 @@ impl AsyncTransform for ReadDataTransform {
             .and_then(|meta| (!meta.part_ptr.is_empty()).then(|| meta.part_ptr.clone()))
             .ok_or_else(|| ErrorCode::Internal("AsyncReadDataTransform got wrong meta data"))?;
 
+        if let Some(replay) = self.runtime_scan_filters.partition_replay() {
+            replay.reader_batch(parts.len(), self.replay_reader);
+        }
         self.read_parts(parts).await
     }
 }

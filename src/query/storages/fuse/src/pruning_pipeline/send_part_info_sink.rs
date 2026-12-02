@@ -26,6 +26,7 @@ use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::TopK;
 use databend_common_catalog::plan::VirtualColumnInfo;
+use databend_common_catalog::runtime_filter_info::PartitionReplay;
 use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -48,6 +49,7 @@ use parking_lot::Mutex;
 
 use crate::FuseTable;
 use crate::pruning::FusePruner;
+use crate::pruning_pipeline::LimitPruneHint;
 use crate::pruning_pipeline::block_prune_result_meta::BlockPruneResult;
 
 pub struct SendPartCache {
@@ -66,12 +68,14 @@ pub struct SendPartState {
     /// the deterministic key, since a later query with the same plan may need
     /// the blocks that were skipped.
     incomplete: AtomicBool,
+    limit_hint: Option<LimitPruneHint>,
     data_metrics: Arc<StorageMetrics>,
 }
 
 impl SendPartState {
-    pub fn create(
+    pub(crate) fn create(
         derterministic_cache_key: Option<String>,
+        limit_hint: Option<LimitPruneHint>,
         limit: Option<usize>,
         fuse_pruner: Arc<FusePruner>,
         data_metrics: Arc<StorageMetrics>,
@@ -88,15 +92,43 @@ impl SendPartState {
             }),
             limit: AtomicUsize::new(limit.unwrap_or(usize::MAX)),
             incomplete: AtomicBool::new(false),
+            limit_hint,
             data_metrics,
         }
     }
 
-    pub fn get_pruned_stats(&self) -> PartStatistics {
+    pub fn finish_statistics(&self, replay: Option<&PartitionReplay>) -> PartStatistics {
         let mut send_part_cache = self.cache.lock();
         let pruning_stats = send_part_cache.fuse_pruner.pruning_stats();
         send_part_cache.statistics.pruning_stats = pruning_stats;
-        send_part_cache.statistics.clone()
+        // The full-cache entry describes all candidates. The query report
+        // instead includes dispatched replay blocks and excludes duplicates
+        // discovered during fallback. Do not count a hint as segment pruning.
+        let mut report = send_part_cache.statistics.clone();
+        if let Some(hint) = &self.limit_hint
+            && let Some(replay) = replay
+            && replay.candidate_count() != 0
+        {
+            let duplicates = send_part_cache
+                .partitions
+                .partitions
+                .iter()
+                .filter(|p| hint.already_sent(p))
+                .count();
+            report.partitions_scanned =
+                report.partitions_scanned - duplicates + replay.dispatched();
+            log::info!(
+                "LIMIT partition replay: candidates={}, dispatched={}, decision={:?}",
+                replay.candidate_count(),
+                replay.dispatched(),
+                replay.decision()
+            );
+        }
+        self.data_metrics
+            .inc_partitions_total(report.partitions_total as u64);
+        self.data_metrics
+            .inc_partitions_scanned(report.partitions_scanned as u64);
+        report
     }
 
     pub fn mark_incomplete(&self) {
@@ -109,6 +141,9 @@ impl SendPartState {
 
     pub fn populating_cache(&self) {
         if self.is_incomplete() {
+            if let Some(hint) = &self.limit_hint {
+                hint.publish(&self.cache.lock().partitions);
+            }
             return;
         }
 
@@ -139,11 +174,9 @@ impl SendPartState {
             send_part_cache.statistics.is_exact = false;
         }
         // the kind is determined by the push_downs, should be same for all partitions
-        send_part_cache.partitions.kind = partitions.kind.clone();
-        self.data_metrics
-            .inc_partitions_total(send_part_cache.statistics.partitions_total as u64);
-        self.data_metrics
-            .inc_partitions_scanned(send_part_cache.statistics.partitions_scanned as u64);
+        if !partitions.is_empty() {
+            send_part_cache.partitions.kind = partitions.kind.clone();
+        }
     }
 }
 
@@ -272,15 +305,20 @@ impl AsyncSink for SendPartInfoSink {
             },
         };
 
+        // Include the replayed blocks in a complete result if fallback runs to
+        // completion; suppress duplicates only on the channel to the scanner.
         if self.enable_cache {
-            self.partitions.partitions.extend(info_ptr.clone());
+            self.partitions.partitions.extend(info_ptr.iter().cloned());
         }
-
         for info in info_ptr {
             let Some(sender) = &self.sender else {
                 break;
             };
 
+            let hint = self.send_part_state.limit_hint.as_ref();
+            if hint.is_some_and(|hint| hint.already_sent(&info)) {
+                continue;
+            }
             if sender.send(Ok(info)).await.is_err() {
                 if self.dry_run {
                     break;

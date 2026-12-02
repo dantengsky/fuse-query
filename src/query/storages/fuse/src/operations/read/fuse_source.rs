@@ -75,6 +75,13 @@ pub fn build_fuse_source_pipeline(
 
     let waker = pipeline.get_waker();
     let batch_size = ctx.get_settings().get_storage_fetch_part_num()? as usize;
+    // The fallback gets its parts from the prune receiver. Only its eager
+    // sibling, built after a hint was installed, dispatches replayed blocks.
+    let replay_reader = receiver.is_none()
+        && ctx
+            .get_runtime_scan_filters(plan.scan_id)
+            .partition_replay()
+            .is_some_and(|r| r.candidate_count() != 0);
     let stream: Arc<dyn PartitionStream> = match receiver {
         Some(rx) => Arc::new(ReceiverPartitionStream::new(rx)),
         None => {
@@ -127,6 +134,7 @@ pub fn build_fuse_source_pipeline(
             table_schema.clone(),
             block_reader.clone(),
             read_block_context.clone(),
+            replay_reader,
             input,
             output,
         )

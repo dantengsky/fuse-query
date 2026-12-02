@@ -18,10 +18,12 @@ use std::sync::Arc;
 use databend_common_ast::ast::Engine;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::Runtime;
+use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::PushDownInfo;
+use databend_common_catalog::runtime_filter_info::ReplayDecision;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContextRuntimeFilter;
 use databend_common_exception::ErrorCode;
@@ -29,12 +31,14 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::RemoteExpr;
+use databend_common_expression::ScalarRef;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::number::Int64Type;
 use databend_common_expression::types::number::UInt64Type;
 use databend_common_meta_app::schema::CreateOption;
@@ -53,6 +57,7 @@ use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::QueryPipelineExecutor;
 use databend_query::sessions::QueryContext;
 use databend_query::sessions::TableContext;
+use databend_query::sessions::TableContextPartitionStats;
 use databend_query::sessions::TableContextSettings;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::storages::fuse::FUSE_OPT_KEY_BLOCK_PER_SEGMENT;
@@ -64,6 +69,7 @@ use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
+use futures::TryStreamExt;
 use opendal::Operator;
 
 async fn apply_snapshot_pruning(
@@ -635,5 +641,285 @@ async fn test_lazy_prune_cache_with_runtime_limit_filter() -> anyhow::Result<()>
         "a pruning result cut short by a runtime LIMIT filter must not be cached"
     );
 
+    // Case 3: stop after consuming a real candidate, not before the first one.
+    // A single channel slot guarantees pruning cannot finish all four parts first.
+    let cold = fixture.new_query_ctx().await?;
+    let settings = cold.get_session_settings();
+    settings.set_max_threads(1)?;
+    settings.set_max_storage_io_requests(1)?;
+    let first = stop_after_first_partition(cold, &table, &plan2).await?;
+    let fuse = FuseTable::try_from_table(table.as_ref())?;
+    let make_pipeline = |ctx: Arc<QueryContext>| -> Result<_> {
+        let pipeline = table
+            .build_prune_pipeline(ctx.clone(), &plan2, &mut Pipeline::create(), 0)?
+            .expect("an incomplete result must not bypass pruning");
+        let rx = fuse.pruned_result_receiver.lock().take().unwrap();
+        let executor = QueryPipelineExecutor::create(pipeline, ExecutorSettings::try_create(ctx)?)?;
+        Ok((rx, executor))
+    };
+    assert!(FuseTable::check_prune_cache(&Some(cache_key2.clone())).is_none());
+
+    // The replay can satisfy LIMIT without a single fresh partition. This is
+    // still incomplete, even if no sink ever observes another candidate.
+    let replay = fixture.new_query_ctx().await?;
+    let limit = Arc::new(RuntimeLimitFilter::with_partition_replay());
+    replay.register_runtime_scan_filter(plan2.scan_id, limit.clone());
+    let (rx, executor) = make_pipeline(replay.clone())?;
+    let head = limit
+        .take_replay_partitions()
+        .expect("cold incomplete result");
+    assert!(head.partitions.contains(&first));
+    limit.resolve_partition_replay(ReplayDecision::Satisfied);
+    executor.execute()?;
+    assert!(rx.recv().await.is_err());
+    assert_eq!(
+        replay.get_pruned_partitions_stats()[&0]
+            .pruning_stats
+            .segments_range_pruning_before,
+        0
+    );
+    assert!(FuseTable::check_prune_cache(&Some(cache_key2.clone())).is_none());
+
+    // Now leave the new runtime filter open: all candidates must eventually
+    // arrive exactly once, even when the replayed head alone is insufficient.
+    let warm = fixture.new_query_ctx().await?;
+    settings.set_max_storage_io_requests(num_blocks as u64)?;
+    let limit = Arc::new(RuntimeLimitFilter::with_partition_replay());
+    warm.register_runtime_scan_filter(plan2.scan_id, limit.clone());
+    let (rx, executor) = make_pipeline(warm)?;
+    let replayed = limit.take_replay_partitions().unwrap();
+    let mut locations = HashSet::new();
+    for part in replayed.partitions {
+        assert!(locations.insert(FuseBlockPartInfo::from_part(&part)?.location.clone()));
+    }
+    limit.resolve_partition_replay(ReplayDecision::NeedRemaining);
+    executor.execute()?;
+    while let Ok(part) = rx.recv().await {
+        assert!(locations.insert(FuseBlockPartInfo::from_part(&part?)?.location.clone()));
+    }
+    assert_eq!(locations.len(), num_blocks);
+    let (_, complete) =
+        FuseTable::check_prune_cache(&Some(cache_key2)).expect("completed fallback is cacheable");
+    assert_eq!(complete.len(), num_blocks);
+
+    Ok(())
+}
+
+async fn stop_after_first_partition(
+    ctx: Arc<QueryContext>,
+    table: &Arc<dyn Table>,
+    plan: &DataSourcePlan,
+) -> anyhow::Result<PartInfoPtr> {
+    use databend_common_catalog::runtime_filter_info::RuntimeLimitFilter;
+
+    let limit = Arc::new(RuntimeLimitFilter::with_partition_replay());
+    ctx.register_runtime_scan_filter(plan.scan_id, limit.clone());
+    let pipeline = table
+        .build_prune_pipeline(ctx.clone(), plan, &mut Pipeline::create(), 0)?
+        .unwrap();
+    let rx = FuseTable::try_from_table(table.as_ref())?
+        .pruned_result_receiver
+        .lock()
+        .take()
+        .unwrap();
+    assert_eq!(rx.capacity(), Some(1));
+    let consumer = tokio::spawn(async move {
+        let first = rx.recv().await;
+        limit.finish();
+        rx.close();
+        first
+    });
+    QueryPipelineExecutor::create(pipeline, ExecutorSettings::try_create(ctx)?)?.execute()?;
+    Ok(consumer.await???)
+}
+
+async fn run_limit_query(ctx: Arc<QueryContext>, sql: &str) -> anyhow::Result<Vec<DataBlock>> {
+    Ok(
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            execute_query(ctx, sql).await?.try_collect().await
+        })
+        .await??,
+    )
+}
+
+async fn sql_scan(ctx: Arc<QueryContext>, sql: &str) -> anyhow::Result<DataSourcePlan> {
+    use databend_common_sql::Planner;
+    use databend_common_sql::plans::Plan;
+    use databend_query::physical_plans::PhysicalPlanBuilder;
+
+    let (
+        Plan::Query {
+            metadata,
+            bind_context,
+            s_expr,
+            ..
+        },
+        _,
+    ) = Planner::new(ctx.clone()).plan_sql(sql).await?
+    else {
+        panic!("expected SELECT")
+    };
+    let plan = PhysicalPlanBuilder::new(metadata, ctx, false)
+        .build(&s_expr, bind_context.column_set())
+        .await?;
+    let mut scans = Vec::new();
+    plan.get_all_data_source(&mut scans);
+    assert_eq!(scans.len(), 1);
+    Ok(*scans.pop().unwrap().1)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_limit_replay_excludes_offset_and_unfiltered_scan() -> anyhow::Result<()> {
+    use databend_storages_common_cache::CacheAccessor;
+    use databend_storages_common_cache::CacheManager;
+
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let settings = ctx.get_session_settings();
+    settings.set_max_threads(1)?;
+    settings.set_max_storage_io_requests(1)?;
+    settings.set_setting("enable_query_result_cache".into(), "0".into())?;
+    create_test_table(&fixture, ctx, "excluded_replay", 64, 10).await?;
+    let table = format!("{}.excluded_replay", fixture.default_db_name());
+    let cache = CacheManager::instance()
+        .get_prune_partitions_cache()
+        .unwrap();
+    for suffix in ["where b % 2 = 0 limit 7 offset 1", "limit 7"] {
+        let sql = format!("select * from {table} {suffix}");
+        let scan = sql_scan(fixture.new_query_ctx().await?, &sql).await?;
+        let key = lazy_prune_cache_key(&scan).unwrap();
+        let hint_key = format!("limit-head:{key}");
+        let ctx = fixture.new_query_ctx().await?;
+        let blocks = run_limit_query(ctx.clone(), &sql).await?;
+        assert_eq!(blocks.iter().map(DataBlock::num_rows).sum::<usize>(), 7);
+        assert!(ctx.get_runtime_scan_filters(0).partition_replay().is_none());
+        assert!(
+            !cache.contains_key(&hint_key),
+            "ineligible scan published hint"
+        );
+        if suffix.contains("offset") {
+            // Seed with an actual hint from the same filtered scan, then verify
+            // OFFSET neither consumes it nor replaces it on early completion.
+            run_limit_query(
+                fixture.new_query_ctx().await?,
+                &sql.replace("limit 7 offset 1", "limit 8"),
+            )
+            .await?;
+            let before = cache
+                .get(&hint_key)
+                .expect("compatible scan published hint");
+            let ctx = fixture.new_query_ctx().await?;
+            assert_eq!(
+                run_limit_query(ctx.clone(), &sql)
+                    .await?
+                    .iter()
+                    .map(DataBlock::num_rows)
+                    .sum::<usize>(),
+                7
+            );
+            assert!(ctx.get_runtime_scan_filters(0).partition_replay().is_none());
+            assert!(Arc::ptr_eq(&before, &cache.get(&hint_key).unwrap()));
+        }
+    }
+    Ok(())
+}
+
+/// Exercise the physical replay scan and its real downstream predicates, not
+/// just the prune pipeline's stop/resume signal.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_limit_replay_skips_segment_pruning() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    fixture.create_default_database().await?;
+    let settings = ctx.get_session_settings();
+    settings.set_max_threads(1)?;
+    settings.set_max_storage_io_requests(1)?;
+    settings.set_setting("enable_query_result_cache".into(), "0".into())?;
+    let table = create_test_table(&fixture, ctx, "limit_replay", 64, 10).await?;
+    let sql = format!(
+        "select * from {}.limit_replay where b % 2 = 0 limit 7",
+        fixture.default_db_name()
+    );
+    for warm in [false, true] {
+        // Seed under backpressure; exercise several waiting segment sources
+        // and sinks in both the replay-only and fallback executions.
+        if warm {
+            settings.set_max_threads(4)?;
+            settings.set_max_storage_io_requests(4)?;
+        }
+        let ctx = fixture.new_query_ctx().await?;
+        let blocks = run_limit_query(ctx.clone(), &sql).await?;
+        let filters = ctx.get_runtime_scan_filters(0);
+        let replay = filters.partition_replay().expect("eligible scan");
+        assert_eq!(replay.dispatched() != 0, warm);
+        if warm {
+            assert_eq!(replay.decision(), ReplayDecision::Satisfied);
+            assert!(replay.dispatched() <= replay.candidate_count());
+            assert_eq!(
+                ctx.get_pruned_partitions_stats()
+                    .values()
+                    .next()
+                    .unwrap()
+                    .partitions_scanned,
+                replay.dispatched()
+            );
+        }
+        assert_eq!(blocks.iter().map(DataBlock::num_rows).sum::<usize>(), 7);
+        let stats = ctx.get_pruned_partitions_stats();
+        assert_eq!(stats.len(), 1);
+        let segments = stats
+            .values()
+            .next()
+            .unwrap()
+            .pruning_stats
+            .segments_range_pruning_before;
+        assert_eq!(
+            segments == 0,
+            warm,
+            "unexpected segment pruning: {segments}"
+        );
+    }
+
+    // LIMIT is part of these scan pushdowns; the LIMIT 7 hint is NOT a hit
+    // for LIMIT 1000. Cut the latter's own pruning short at a real partition
+    // to exercise the SQL fallback, without weakening cache identity.
+    let sql = sql.replace("limit 7", "limit 1000");
+    let scan = sql_scan(fixture.new_query_ctx().await?, &sql).await?;
+    let cache_key = lazy_prune_cache_key(&scan).unwrap();
+    settings.set_max_threads(1)?;
+    settings.set_max_storage_io_requests(1)?;
+    stop_after_first_partition(fixture.new_query_ctx().await?, &table, &scan).await?;
+    settings.set_max_threads(4)?;
+    settings.set_max_storage_io_requests(4)?;
+    let ctx = fixture.new_query_ctx().await?;
+    let blocks = run_limit_query(ctx.clone(), &sql).await?;
+    let filters = ctx.get_runtime_scan_filters(0);
+    let replay = filters.partition_replay().unwrap();
+    assert!(replay.dispatched() > 0);
+    assert_eq!(replay.dispatched(), replay.candidate_count());
+    assert_eq!(replay.decision(), ReplayDecision::NeedRemaining);
+    let stats = ctx.get_pruned_partitions_stats();
+    let stats = stats.values().next().unwrap();
+    assert!(stats.pruning_stats.segments_range_pruning_before > 0);
+    // b % 2 can leave false positives at range-prune time, so compare
+    // against the independently cached, complete partition set, not row count.
+    let (_, complete) = FuseTable::check_prune_cache(&Some(cache_key)).expect("complete fallback");
+    assert_eq!(stats.partitions_scanned, complete.len());
+    let result = DataBlock::concat(&blocks)?;
+    let mut counts = [0; 64];
+    for i in 0..result.num_rows() {
+        let Some(ScalarRef::Number(NumberScalar::UInt64(value))) = result.columns()[1].index(i)
+        else {
+            panic!("expected UInt64");
+        };
+        counts[value as usize] += 1;
+    }
+    assert!(
+        counts
+            .iter()
+            .enumerate()
+            .all(|(i, &n)| n == if i % 2 == 0 { 10 } else { 0 })
+    );
     Ok(())
 }

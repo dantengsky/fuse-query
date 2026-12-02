@@ -19,12 +19,15 @@ use std::sync::Arc;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::NUM_ROW_ID_PREFIX_BITS;
+use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::runtime_filter_info::ReplayDecision;
 use databend_common_catalog::runtime_filter_info::RuntimeLimitFilter;
 use databend_common_catalog::table_context::TableContextRuntimeFilter;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
+use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::Expr;
 use databend_common_expression::ROW_ID_COL_NAME;
@@ -34,7 +37,9 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::filters::TransformLimit;
+use databend_common_pipeline_transforms::processors::Transform;
 use databend_common_sql::ColumnEntry;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::IndexType;
@@ -46,6 +51,7 @@ use databend_common_sql::optimizer::ir::SExpr;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::Sort;
+use crate::physical_plans::TableScan;
 use crate::physical_plans::explain::PlanStatsInfo;
 use crate::physical_plans::format::LimitFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -138,7 +144,15 @@ impl IPhysicalPlan for Limit {
                     DataSourceInfo::TableSource(table_info) if table_info.engine() == "FUSE" => {
                         let ctx = &builder.ctx;
                         let scan_id = source.scan_id;
-                        let limit_filter = Arc::new(RuntimeLimitFilter::new());
+                        let filtered = source
+                            .push_downs
+                            .as_ref()
+                            .is_some_and(|p| p.filters.is_some());
+                        let limit_filter = Arc::new(if self.offset == 0 && filtered {
+                            RuntimeLimitFilter::with_partition_replay()
+                        } else {
+                            RuntimeLimitFilter::new()
+                        });
                         ctx.register_runtime_scan_filter(scan_id, limit_filter.clone());
                         Some(limit_filter)
                     }
@@ -148,6 +162,23 @@ impl IPhysicalPlan for Limit {
         };
 
         self.input.build_pipeline(builder)?;
+        if let Some(filter) = &runtime_limit_filter
+            && let Some(parts) = filter.take_replay_partitions()
+        {
+            let fallback = builder.main_pipeline.take_sinks();
+            // Rebuild exactly the same scan/filter/projection over a finite input.
+            // Its EOF (unlike an empty partition channel) means all replayed rows
+            // have undergone the real predicates, including secure filters.
+            replay_scan(&self.input, parts)?.build_pipeline(builder)?;
+            builder.main_pipeline.try_resize(1)?;
+            builder
+                .main_pipeline
+                .add_transformer(|| LimitReplayProgress {
+                    remaining: self.limit.unwrap(),
+                    filter: filter.clone(),
+                });
+            builder.main_pipeline.extend_sinks(fallback);
+        }
 
         if self.limit.is_some() || self.offset != 0 {
             builder.main_pipeline.try_resize(1)?;
@@ -160,6 +191,50 @@ impl IPhysicalPlan for Limit {
                     runtime_limit_filter.clone(),
                 )?))
             })?;
+        }
+        Ok(())
+    }
+}
+
+/// Only used on the unary path accepted by `runtime_scan_data_source`.
+#[recursive::recursive]
+fn replay_scan(plan: &PhysicalPlan, parts: Partitions) -> Result<PhysicalPlan> {
+    if let Some(scan) = TableScan::from_physical_plan(plan) {
+        let mut scan = scan.clone();
+        scan.source.parts = parts;
+        return Ok(PhysicalPlan::new(scan));
+    }
+    let child = plan
+        .children()
+        .next()
+        .ok_or_else(|| ErrorCode::Internal("Missing LIMIT replay scan"))?;
+    Ok(plan.derive(vec![replay_scan(child, parts)?]))
+}
+
+struct LimitReplayProgress {
+    remaining: usize,
+    filter: Arc<RuntimeLimitFilter>,
+}
+
+impl Transform for LimitReplayProgress {
+    const NAME: &'static str = "LimitReplayProgress";
+
+    fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
+        if self.remaining != 0 {
+            self.remaining = self.remaining.saturating_sub(block.num_rows());
+            if self.remaining == 0 {
+                log::info!("LIMIT partition replay satisfied; skipping segment pruning");
+                self.filter
+                    .resolve_partition_replay(ReplayDecision::Satisfied);
+            }
+        }
+        Ok(block)
+    }
+
+    fn on_finish(&mut self) -> Result<()> {
+        if self.remaining != 0 {
+            self.filter
+                .resolve_partition_replay(ReplayDecision::NeedRemaining);
         }
         Ok(())
     }
