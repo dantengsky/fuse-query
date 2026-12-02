@@ -99,6 +99,7 @@ use crate::pruning_pipeline::AsyncBlockPruneTransform;
 use crate::pruning_pipeline::ColumnOrientedBlockPruneSink;
 use crate::pruning_pipeline::ExtractSegmentTransform;
 use crate::pruning_pipeline::LazySegmentReceiverSource;
+use crate::pruning_pipeline::LimitPruneHint;
 use crate::pruning_pipeline::PrunedColumnOrientedSegmentMeta;
 use crate::pruning_pipeline::PrunedCompactSegmentMeta;
 use crate::pruning_pipeline::PrunedSegmentMeta;
@@ -433,8 +434,55 @@ impl FuseTable {
         // the surplus would only add processors to the executor graph.
         let (max_threads, max_io_requests) =
             Self::prune_pipeline_widths(&ctx, self.adjust_io_request(&ctx)?, partitions_total)?;
+        let push_down = pruner.push_down.clone();
+        let runtime_scan_filters = ctx.get_runtime_scan_filters(scan_id);
+        let limit = push_down
+            .as_ref()
+            .filter(|p| p.order_by.is_empty() && p.filters.is_none())
+            .and_then(|p| p.limit);
+        // Registering a runtime LIMIT doesn't change the candidate set until it
+        // actually fires. Keep the full cache for e.g. a point lookup below its
+        // limit; the sink marks a truncated result incomplete. Runtime TopN can
+        // discard entire segments before they reach the sink, so exclude it.
+        let enable_prune_cache = ctx.get_settings().get_enable_prune_cache()?
+            && runtime_scan_filters.preferred_filter().is_none();
+        let dry_run = matches!(ctx.get_query_kind(), QueryKind::Explain);
+        let limit_hint = derterministic_cache_key
+            .as_deref()
+            .filter(|_| {
+                enable_prune_cache
+                    && !dry_run
+                    && !runtime_scan_filters.is_finished()
+                    && push_down.as_ref().is_some_and(LimitPruneHint::eligible)
+            })
+            .and_then(|key| LimitPruneHint::prepare(key, runtime_scan_filters.partition_replay()?));
+        if limit_hint.is_some() {
+            let filters = runtime_scan_filters.clone();
+            prune_pipeline.set_on_init(move || {
+                if let Some(replay) = filters.partition_replay() {
+                    replay.pruning_started();
+                }
+                Ok(())
+            });
+        }
+        let decision = limit_hint.as_ref().and_then(|hint| hint.decision.clone());
+        let send_part_state = Arc::new(SendPartState::create(
+            derterministic_cache_key,
+            limit_hint,
+            limit,
+            pruner.clone(),
+            self.data_metrics.clone(),
+            partitions_total,
+        ));
         prune_pipeline.add_source(
-            |output| LazySegmentReceiverSource::create(ctx.clone(), segment_rx.clone(), output),
+            |output| {
+                LazySegmentReceiverSource::create(
+                    ctx.clone(),
+                    segment_rx.clone(),
+                    output,
+                    decision.clone().map(|rx| (rx, send_part_state.clone())),
+                )
+            },
             max_threads,
         )?;
         let segment_pruner = SegmentPruner::create(
@@ -461,7 +509,6 @@ impl FuseTable {
 
         // Under runtime TopN (`enable_top_n`), schedule the most promising
         // segments first so the shared boundary converges early.
-        let runtime_scan_filters = ctx.get_runtime_scan_filters(scan_id);
         Self::add_runtime_top_n_segment_reorder::<PrunedCompactSegmentMeta>(
             prune_pipeline,
             &runtime_scan_filters,
@@ -493,7 +540,6 @@ impl FuseTable {
             })?;
         }
 
-        let push_down = pruner.push_down.clone();
         // The static TopN pruner accumulates every surviving block meta
         // behind a single-stream barrier before emitting a minimal cover.
         // The runtime TopN boundary subsumes its value-statistics branch
@@ -556,28 +602,6 @@ impl FuseTable {
             })
             .transpose()?;
 
-        let limit = push_down
-            .as_ref()
-            .filter(|p| p.order_by.is_empty() && p.filters.is_none())
-            .and_then(|p| p.limit);
-        // A runtime `LIMIT` scan filter does not by itself make the pruning
-        // result plan-dependent: a point lookup under `LIMIT n` prunes exactly
-        // like the plain query as long as the limit is never reached. The sink
-        // records whether the filter cut the result short and only then skips
-        // the cache, so such queries keep replaying the cached result instead
-        // of re-pruning every segment on every execution. A runtime TopN
-        // boundary is different: `RuntimeTopNSegmentReorder` drops whole
-        // segments before the sink sees them, so that result is never cached.
-        let enable_prune_cache = ctx.get_settings().get_enable_prune_cache()?
-            && runtime_scan_filters.preferred_filter().is_none();
-        let dry_run = matches!(ctx.get_query_kind(), QueryKind::Explain);
-        let send_part_state = Arc::new(SendPartState::create(
-            derterministic_cache_key,
-            limit,
-            pruner.clone(),
-            self.data_metrics.clone(),
-            partitions_total,
-        ));
         prune_pipeline.add_sink(|input| {
             SendPartInfoSink::create(
                 input,
@@ -595,7 +619,8 @@ impl FuseTable {
         prune_pipeline.set_on_finished(move |info: &ExecutionInfo| {
             if let Ok(()) = info.res {
                 // only populating cache when the pipeline is finished successfully
-                let pruned_part_stats = send_part_state.get_pruned_stats();
+                let pruned_part_stats =
+                    send_part_state.finish_statistics(runtime_scan_filters.partition_replay());
                 ctx.set_pruned_partitions_stats(plan_id, pruned_part_stats);
                 if enable_prune_cache {
                     info!("Prune cache enabled");
@@ -733,7 +758,9 @@ impl FuseTable {
         )?;
 
         prune_pipeline.add_source(
-            |output| LazySegmentReceiverSource::create(ctx.clone(), segment_rx.clone(), output),
+            |output| {
+                LazySegmentReceiverSource::create(ctx.clone(), segment_rx.clone(), output, None)
+            },
             max_threads,
         )?;
         prune_pipeline.add_transform(|input, output| {

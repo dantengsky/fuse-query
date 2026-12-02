@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use async_channel::Receiver;
+use databend_common_catalog::runtime_filter_info::ReplayDecision;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -25,9 +26,14 @@ use databend_common_pipeline::sources::AsyncSourcer;
 
 use crate::SegmentLocation;
 use crate::pruning_pipeline::LazySegmentMeta;
+use crate::pruning_pipeline::SendPartState;
 
 pub struct LazySegmentReceiverSource {
     pub meta_receiver: Receiver<SegmentLocation>,
+    replay_limit: Option<(
+        tokio::sync::watch::Receiver<ReplayDecision>,
+        Arc<SendPartState>,
+    )>,
 }
 
 impl LazySegmentReceiverSource {
@@ -35,9 +41,14 @@ impl LazySegmentReceiverSource {
         ctx: Arc<dyn TableContext>,
         receiver: Receiver<SegmentLocation>,
         output_port: Arc<OutputPort>,
+        replay_limit: Option<(
+            tokio::sync::watch::Receiver<ReplayDecision>,
+            Arc<SendPartState>,
+        )>,
     ) -> Result<ProcessorPtr> {
         AsyncSourcer::create(ctx.get_scan_progress(), output_port, Self {
             meta_receiver: receiver,
+            replay_limit,
         })
     }
 }
@@ -49,6 +60,18 @@ impl AsyncSource for LazySegmentReceiverSource {
 
     #[async_backtrace::framed]
     async fn generate(&mut self) -> Result<Option<DataBlock>> {
+        // Replayed blocks can satisfy LIMIT before any fresh segment survives pruning.
+        // In that case don't keep fetching segment metadata just to notify the sink.
+        // A disconnected controller is not evidence of coverage.
+        if let Some((mut decision, state)) = self.replay_limit.take()
+            && decision
+                .wait_for(|state| *state != ReplayDecision::Pending)
+                .await
+                .is_ok_and(|value| *value == ReplayDecision::Satisfied)
+        {
+            state.mark_incomplete();
+            return Ok(None);
+        }
         match self.meta_receiver.recv().await {
             Ok(segments) => Ok(Some(DataBlock::empty_with_meta(LazySegmentMeta::create(
                 segments,

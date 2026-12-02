@@ -20,9 +20,11 @@ use std::fmt::Formatter;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use databend_common_expression::ColumnId;
 use databend_common_expression::Expr;
@@ -33,6 +35,7 @@ use tokio::sync::watch;
 use tokio::sync::watch::Receiver;
 use tokio::sync::watch::Sender;
 
+use crate::plan::Partitions;
 use crate::sbbf::Sbbf;
 
 pub type RuntimeBloomFilter = Arc<Sbbf>;
@@ -113,6 +116,10 @@ impl RuntimeTopNRank<&Scalar> {
 }
 
 pub trait RuntimeScanFilter: Send + Sync {
+    fn partition_replay(&self) -> Option<&PartitionReplay> {
+        None
+    }
+
     fn finished(&self) -> bool {
         false
     }
@@ -134,6 +141,13 @@ pub struct RuntimeScanFilters {
 impl RuntimeScanFilters {
     pub fn is_empty(&self) -> bool {
         self.filters.is_empty()
+    }
+
+    pub fn partition_replay(&self) -> Option<&PartitionReplay> {
+        match self.filters.as_slice() {
+            [filter] => filter.partition_replay(),
+            _ => None,
+        }
     }
 
     pub fn push(&mut self, filter: Arc<dyn RuntimeScanFilter>) {
@@ -324,6 +338,68 @@ impl RuntimeScanFilter for RuntimeTopNFilter {
 pub struct RuntimeLimitFilter {
     finished: AtomicBool,
     recheck: RuntimeFilterNotify,
+    replay: Option<PartitionReplay>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayDecision {
+    Pending,
+    NeedRemaining,
+    Satisfied,
+}
+
+/// Capability shared only by the eligible LIMIT and its scan. A cache miss
+/// still permits recording candidates, but does not arm the wait in sources.
+pub struct PartitionReplay {
+    parts: parking_lot::Mutex<Option<Partitions>>,
+    decision: Sender<ReplayDecision>,
+    candidate_count: AtomicU64,
+    dispatched: AtomicU64,
+    pruning_started: OnceLock<Instant>,
+    first_read: OnceLock<Instant>,
+}
+
+impl PartitionReplay {
+    pub fn install(&self, parts: Partitions) -> Receiver<ReplayDecision> {
+        self.candidate_count
+            .store(parts.len() as u64, Ordering::Relaxed);
+        *self.parts.lock() = Some(parts);
+        self.decision.subscribe()
+    }
+
+    pub fn candidate_count(&self) -> usize {
+        self.candidate_count.load(Ordering::Relaxed) as usize
+    }
+
+    pub fn pruning_started(&self) {
+        self.pruning_started.get_or_init(Instant::now);
+    }
+
+    /// Timestamp the first actual reader batch, not partition enumeration
+    /// during planning. Includes cold scans so cold/warm timings are comparable.
+    pub fn reader_batch(&self, count: usize, from_replay: bool) {
+        if let Some(start) = self.pruning_started.get() {
+            self.first_read.get_or_init(|| {
+                let now = Instant::now();
+                log::info!(
+                    "Filtered LIMIT: first reader batch after {:?} (replay={from_replay})",
+                    now.duration_since(*start)
+                );
+                now
+            });
+        }
+        if from_replay {
+            self.dispatched.fetch_add(count as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn dispatched(&self) -> usize {
+        self.dispatched.load(Ordering::Relaxed) as usize
+    }
+
+    pub fn decision(&self) -> ReplayDecision {
+        *self.decision.borrow()
+    }
 }
 
 impl RuntimeLimitFilter {
@@ -331,11 +407,49 @@ impl RuntimeLimitFilter {
         Self {
             finished: AtomicBool::new(false),
             recheck: RuntimeFilterNotify::new(),
+            replay: None,
+        }
+    }
+
+    pub fn with_partition_replay() -> Self {
+        Self {
+            replay: Some(PartitionReplay {
+                parts: Default::default(),
+                decision: watch::channel(ReplayDecision::Pending).0,
+                candidate_count: AtomicU64::new(0),
+                dispatched: AtomicU64::new(0),
+                pruning_started: OnceLock::new(),
+                first_read: OnceLock::new(),
+            }),
+            ..Self::new()
+        }
+    }
+
+    pub fn take_replay_partitions(&self) -> Option<Partitions> {
+        self.replay.as_ref()?.parts.lock().take()
+    }
+
+    pub fn resolve_partition_replay(&self, result: ReplayDecision) {
+        if let Some(replay) = &self.replay {
+            replay.decision.send_if_modified(|decision| {
+                if *decision != ReplayDecision::Pending {
+                    return false;
+                }
+                *decision = result;
+                true
+            });
         }
     }
 
     pub fn finish(&self) {
         if !self.finished.swap(true, Ordering::AcqRel) {
+            if let Some(start) = self.replay.as_ref().and_then(|r| r.first_read.get()) {
+                log::info!(
+                    "Filtered LIMIT stopped scan: {:?} since first reader batch",
+                    start.elapsed()
+                );
+            }
+            self.resolve_partition_replay(ReplayDecision::Satisfied);
             self.recheck.notify();
         }
     }
@@ -348,6 +462,10 @@ impl Default for RuntimeLimitFilter {
 }
 
 impl RuntimeScanFilter for RuntimeLimitFilter {
+    fn partition_replay(&self) -> Option<&PartitionReplay> {
+        self.replay.as_ref()
+    }
+
     fn finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
