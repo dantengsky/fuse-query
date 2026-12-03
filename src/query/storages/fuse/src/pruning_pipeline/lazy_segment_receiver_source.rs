@@ -30,10 +30,8 @@ use crate::pruning_pipeline::SendPartState;
 
 pub struct LazySegmentReceiverSource {
     pub meta_receiver: Receiver<SegmentLocation>,
-    replay_limit: Option<(
-        tokio::sync::watch::Receiver<ReplayDecision>,
-        Arc<SendPartState>,
-    )>,
+    replay_decision: Option<tokio::sync::watch::Receiver<ReplayDecision>>,
+    fallback: Option<Arc<SendPartState>>,
 }
 
 impl LazySegmentReceiverSource {
@@ -46,9 +44,11 @@ impl LazySegmentReceiverSource {
             Arc<SendPartState>,
         )>,
     ) -> Result<ProcessorPtr> {
+        let (replay_decision, fallback) = replay_limit.unzip();
         AsyncSourcer::create(ctx.get_scan_progress(), output_port, Self {
             meta_receiver: receiver,
-            replay_limit,
+            replay_decision,
+            fallback,
         })
     }
 }
@@ -63,14 +63,19 @@ impl AsyncSource for LazySegmentReceiverSource {
         // Replayed blocks can satisfy LIMIT before any fresh segment survives pruning.
         // In that case don't keep fetching segment metadata just to notify the sink.
         // A disconnected controller is not evidence of coverage.
-        if let Some((mut decision, state)) = self.replay_limit.take()
-            && decision
-                .wait_for(|state| *state != ReplayDecision::Pending)
-                .await
-                .is_ok_and(|value| *value == ReplayDecision::Satisfied)
-        {
-            state.mark_incomplete();
-            return Ok(None);
+        if let Some(state) = &self.fallback {
+            if let Some(mut decision) = self.replay_decision.take()
+                && decision
+                    .wait_for(|state| *state != ReplayDecision::Pending)
+                    .await
+                    .is_ok_and(|value| *value == ReplayDecision::Satisfied)
+            {
+                state.mark_incomplete();
+                return Ok(None);
+            }
+            if state.stop_finished_fallback() {
+                return Ok(None);
+            }
         }
         match self.meta_receiver.recv().await {
             Ok(segments) => Ok(Some(DataBlock::empty_with_meta(LazySegmentMeta::create(

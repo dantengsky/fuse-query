@@ -680,6 +680,26 @@ async fn test_lazy_prune_cache_with_runtime_limit_filter() -> anyhow::Result<()>
     );
     assert!(FuseTable::check_prune_cache(&Some(cache_key2.clone())).is_none());
 
+    // Fallback was released but its consumer stopped before any fresh segment
+    // could run. NeedRemaining is sticky, so the sources must also consult the
+    // live LIMIT, without publishing an empty complete result for this key.
+    let stopped = fixture.new_query_ctx().await?;
+    let limit = Arc::new(RuntimeLimitFilter::with_partition_replay());
+    stopped.register_runtime_scan_filter(plan2.scan_id, limit.clone());
+    let (rx, executor) = make_pipeline(stopped.clone())?;
+    assert!(limit.take_replay_partitions().is_some());
+    limit.resolve_partition_replay(ReplayDecision::NeedRemaining);
+    limit.finish();
+    executor.execute()?;
+    assert!(rx.recv().await.is_err());
+    assert_eq!(
+        stopped.get_pruned_partitions_stats()[&0]
+            .pruning_stats
+            .segments_range_pruning_before,
+        0
+    );
+    assert!(FuseTable::check_prune_cache(&Some(cache_key2.clone())).is_none());
+
     // Now leave the new runtime filter open: all candidates must eventually
     // arrive exactly once, even when the replayed head alone is insufficient.
     let warm = fixture.new_query_ctx().await?;

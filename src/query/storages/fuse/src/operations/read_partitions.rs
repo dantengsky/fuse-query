@@ -469,11 +469,13 @@ impl FuseTable {
         let send_part_state = Arc::new(SendPartState::create(
             derterministic_cache_key,
             limit_hint,
+            runtime_scan_filters.clone(),
             limit,
             pruner.clone(),
             self.data_metrics.clone(),
             partitions_total,
         ));
+        let fallback = decision.as_ref().map(|_| send_part_state.clone());
         prune_pipeline.add_source(
             |output| {
                 LazySegmentReceiverSource::create(
@@ -502,6 +504,7 @@ impl FuseTable {
                 output,
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
+                fallback.clone(),
             )
         })?;
         // Block-level pruning below is CPU bound; go back to `max_threads`.
@@ -531,12 +534,22 @@ impl FuseTable {
         {
             // async pruning with bloom index or inverted index.
             prune_pipeline.add_transform(|input, output| {
-                AsyncBlockPruneTransform::create(input, output, block_pruner.clone())
+                AsyncBlockPruneTransform::create(
+                    input,
+                    output,
+                    block_pruner.clone(),
+                    fallback.clone(),
+                )
             })?;
         } else {
             // sync pruning without a bloom index and inverted index.
             prune_pipeline.add_transform(|input, output| {
-                SyncBlockPruneTransform::create(input, output, block_pruner.clone())
+                SyncBlockPruneTransform::create(
+                    input,
+                    output,
+                    block_pruner.clone(),
+                    fallback.clone(),
+                )
             })?;
         }
 
@@ -769,6 +782,7 @@ impl FuseTable {
                 output,
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
+                None,
             )
         })?;
         // Same segment scheduling as the row-oriented path.
