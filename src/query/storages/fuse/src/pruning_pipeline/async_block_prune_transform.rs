@@ -27,11 +27,13 @@ use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_table_meta::meta::BlockMeta;
 
 use crate::pruning::BlockPruner;
+use crate::pruning_pipeline::SendPartState;
 use crate::pruning_pipeline::block_metas_meta::BlockMetasMeta;
 use crate::pruning_pipeline::block_prune_result_meta::BlockPruneResult;
 
 pub struct AsyncBlockPruneTransform {
     pub block_pruner: Arc<BlockPruner>,
+    fallback: Option<Arc<SendPartState>>,
 }
 
 impl AsyncBlockPruneTransform {
@@ -39,11 +41,15 @@ impl AsyncBlockPruneTransform {
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
         block_pruner: Arc<BlockPruner>,
+        fallback: Option<Arc<SendPartState>>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncAccumulatingTransformer::create(
             input,
             output,
-            AsyncBlockPruneTransform { block_pruner },
+            AsyncBlockPruneTransform {
+                block_pruner,
+                fallback,
+            },
         )))
     }
 }
@@ -55,6 +61,13 @@ impl AsyncAccumulatingTransform for AsyncBlockPruneTransform {
     async fn transform(&mut self, mut data: DataBlock) -> Result<Option<DataBlock>> {
         if let Some(ptr) = data.take_meta() {
             if let Some(meta) = BlockMetasMeta::downcast_from(ptr) {
+                if self
+                    .fallback
+                    .as_ref()
+                    .is_some_and(|s| s.stop_finished_fallback())
+                {
+                    return Ok(None);
+                }
                 let block_meta_indexes =
                     self.block_pruner.internal_column_pruning(&meta.block_metas);
 

@@ -68,6 +68,7 @@ pub struct SendPartState {
     /// the deterministic key, since a later query with the same plan may need
     /// the blocks that were skipped.
     incomplete: AtomicBool,
+    runtime_scan_filters: RuntimeScanFilters,
     limit_hint: Option<LimitPruneHint>,
     data_metrics: Arc<StorageMetrics>,
 }
@@ -76,6 +77,7 @@ impl SendPartState {
     pub(crate) fn create(
         derterministic_cache_key: Option<String>,
         limit_hint: Option<LimitPruneHint>,
+        runtime_scan_filters: RuntimeScanFilters,
         limit: Option<usize>,
         fuse_pruner: Arc<FusePruner>,
         data_metrics: Arc<StorageMetrics>,
@@ -92,6 +94,7 @@ impl SendPartState {
             }),
             limit: AtomicUsize::new(limit.unwrap_or(usize::MAX)),
             incomplete: AtomicBool::new(false),
+            runtime_scan_filters,
             limit_hint,
             data_metrics,
         }
@@ -129,6 +132,17 @@ impl SendPartState {
         self.data_metrics
             .inc_partitions_scanned(report.partitions_scanned as u64);
         report
+    }
+
+    /// NeedRemaining lets this scan resume pruning; it does not mean the local
+    /// LIMIT is still open. Any stage dropping work must veto the full cache,
+    /// even if no new partition ever reaches the sink.
+    pub(super) fn stop_finished_fallback(&self) -> bool {
+        if self.runtime_scan_filters.is_finished() {
+            self.mark_incomplete();
+            return true;
+        }
+        false
     }
 
     pub fn mark_incomplete(&self) {

@@ -23,11 +23,13 @@ use databend_common_pipeline_transforms::processors::BlockMetaAccumulatingTransf
 use databend_common_pipeline_transforms::processors::BlockMetaAccumulatingTransformer;
 
 use crate::pruning::BlockPruner;
+use crate::pruning_pipeline::SendPartState;
 use crate::pruning_pipeline::block_metas_meta::BlockMetasMeta;
 use crate::pruning_pipeline::block_prune_result_meta::BlockPruneResult;
 
 pub struct SyncBlockPruneTransform {
     block_pruner: Arc<BlockPruner>,
+    fallback: Option<Arc<SendPartState>>,
 }
 
 impl SyncBlockPruneTransform {
@@ -35,10 +37,12 @@ impl SyncBlockPruneTransform {
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
         block_pruner: Arc<BlockPruner>,
+        fallback: Option<Arc<SendPartState>>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(
             BlockMetaAccumulatingTransformer::create(input, output, SyncBlockPruneTransform {
                 block_pruner,
+                fallback,
             }),
         ))
     }
@@ -48,6 +52,13 @@ impl BlockMetaAccumulatingTransform<BlockMetasMeta> for SyncBlockPruneTransform 
     const NAME: &'static str = "SyncBlockPruneTransform";
 
     fn transform(&mut self, data: BlockMetasMeta) -> Result<Option<DataBlock>> {
+        if self
+            .fallback
+            .as_ref()
+            .is_some_and(|s| s.stop_finished_fallback())
+        {
+            return Ok(None);
+        }
         let block_meta_indexes = self.block_pruner.internal_column_pruning(&data.block_metas);
 
         let result = self.block_pruner.block_pruning_sync(

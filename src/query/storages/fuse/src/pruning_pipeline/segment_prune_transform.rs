@@ -29,10 +29,12 @@ use super::PrunedSegmentMeta;
 use crate::pruning::PruningContext;
 use crate::pruning::SegmentPruner;
 use crate::pruning_pipeline::LazySegmentMeta;
+use crate::pruning_pipeline::SendPartState;
 
 pub struct SegmentPruneTransform<T: PrunedSegmentMeta> {
     pub segment_pruner: Arc<SegmentPruner>,
     pub pruning_ctx: Arc<PruningContext>,
+    fallback: Option<Arc<SendPartState>>,
     pub _marker: std::marker::PhantomData<T>,
 }
 
@@ -42,6 +44,7 @@ impl<T: PrunedSegmentMeta> SegmentPruneTransform<T> {
         output: Arc<OutputPort>,
         segment_pruner: Arc<SegmentPruner>,
         pruning_context: Arc<PruningContext>,
+        fallback: Option<Arc<SendPartState>>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncAccumulatingTransformer::create(
             input,
@@ -49,6 +52,7 @@ impl<T: PrunedSegmentMeta> SegmentPruneTransform<T> {
             SegmentPruneTransform::<T> {
                 segment_pruner,
                 pruning_ctx: pruning_context,
+                fallback,
                 _marker: std::marker::PhantomData,
             },
         )))
@@ -62,6 +66,13 @@ impl<T: PrunedSegmentMeta> AsyncAccumulatingTransform for SegmentPruneTransform<
     async fn transform(&mut self, mut data: DataBlock) -> Result<Option<DataBlock>> {
         if let Some(ptr) = data.take_meta() {
             if let Some(meta) = LazySegmentMeta::downcast_from(ptr) {
+                if self
+                    .fallback
+                    .as_ref()
+                    .is_some_and(|s| s.stop_finished_fallback())
+                {
+                    return Ok(None);
+                }
                 let location = meta.segment_location;
                 if let Some(pruner) = &self.pruning_ctx.internal_column_pruner {
                     if !pruner.should_keep(SEGMENT_NAME_COL_NAME, &location.location.0) {
