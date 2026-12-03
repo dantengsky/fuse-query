@@ -403,7 +403,7 @@ impl<E> HTTPSessionEndpoint<E> {
             info!(
                 "got request without session, url={}, headers={:?}",
                 req.uri(),
-                &req.headers()
+                sanitize_request_headers(req.headers())
             );
         }
 
@@ -543,9 +543,13 @@ pub async fn forward_request_with_body<T: Into<reqwest::Body>>(
     Ok(poem_resp)
 }
 
-fn get_request_info(mut req: Request) -> String {
-    req.headers_mut().remove(AUTHORIZATION);
-    format!("{req:?}")
+fn get_request_info(req: Request) -> String {
+    format!(
+        "method={} uri={} headers={:?}",
+        req.method(),
+        req.uri(),
+        sanitize_request_headers(req.headers())
+    )
 }
 
 impl<E: Endpoint> Endpoint for HTTPSessionEndpoint<E> {
@@ -712,7 +716,15 @@ impl<E: Endpoint> Endpoint for HTTPSessionEndpoint<E> {
 }
 
 pub fn sanitize_request_headers(headers: &poem::http::HeaderMap) -> HashMap<String, String> {
-    let sensitive_headers = ["authorization", "cookie", "x-clickhouse-key"];
+    let sensitive_headers = [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-clickhouse-key",
+        // May contain a credential-bearing SQL statement, even when the
+        // endpoint eventually rejects it. Never log its original value.
+        "x-databend-sql",
+    ];
     headers
         .iter()
         .map(|(k, v)| {
@@ -757,7 +769,25 @@ mod tests {
     use poem::http::HeaderMap;
 
     use crate::servers::http::middleware::session::get_client_ip;
+    use crate::servers::http::middleware::session::get_request_info;
     use crate::servers::http::middleware::session::sanitize_request_headers;
+
+    #[test]
+    fn test_request_info_does_not_expose_credentials_or_body() {
+        let req = poem::Request::builder()
+            .uri("/v1/query".parse().unwrap())
+            .header("authorization", "Basic dXNlcjpwYXNzd29yZA==")
+            .header("proxy-authorization", "Basic proxy-secret")
+            .header("cookie", "session=cookie-secret")
+            .header("x-databend-sql", "CREATE USER u IDENTIFIED BY 'sql-secret'")
+            .header("x-databend-tenant", "tenant1")
+            .body("body-secret");
+        let logged = get_request_info(req);
+        assert!(logged.contains("/v1/query"), "{logged}");
+        assert!(logged.contains("tenant1"), "{logged}");
+        assert!(!logged.contains("secret"), "{logged}");
+        assert!(!logged.contains("dXNlcjpwYXNzd29yZA=="), "{logged}");
+    }
 
     #[test]
     fn test_parse_ip() {
@@ -774,12 +804,19 @@ mod tests {
         headers.insert("authorization", "Bearer secret".parse().unwrap());
         headers.insert("cookie", "session=secret".parse().unwrap());
         headers.insert("x-clickhouse-key", "secret-key".parse().unwrap());
+        headers.insert("proxy-authorization", "Basic secret".parse().unwrap());
+        headers.insert("x-databend-sql", "SELECT 'secret'".parse().unwrap());
         headers.insert("x-clickhouse-user", "databend".parse().unwrap());
 
         let sanitized = sanitize_request_headers(&headers);
 
         assert_eq!(sanitized.get("authorization"), Some(&"******".to_string()));
         assert_eq!(sanitized.get("cookie"), Some(&"******".to_string()));
+        assert_eq!(
+            sanitized.get("proxy-authorization"),
+            Some(&"******".to_string())
+        );
+        assert_eq!(sanitized.get("x-databend-sql"), Some(&"******".to_string()));
         assert_eq!(
             sanitized.get("x-clickhouse-key"),
             Some(&"******".to_string())
