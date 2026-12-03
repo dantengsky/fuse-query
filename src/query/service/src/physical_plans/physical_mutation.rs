@@ -805,6 +805,7 @@ fn build_mutation_row_fetch(
     );
 
     PhysicalPlan::new(RowFetch {
+        winning_key: None,
         input: plan,
         source: Box::new(source),
         row_id_col_offset: row_id_offset,
