@@ -845,6 +845,71 @@ async fn test_limit_replay_excludes_offset_and_unfiltered_scan() -> anyhow::Resu
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_final_row_blocks_replay() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let settings = ctx.get_session_settings();
+    settings.set_max_threads(1)?;
+    settings.set_max_storage_io_requests(1)?;
+    settings.set_setting("enable_query_result_cache".into(), "0".into())?;
+    settings.set_setting("lazy_read_threshold".into(), "100".into())?;
+    create_test_table(&fixture, ctx, "winner_replay", 64, 10).await?;
+    let table = format!("{}.winner_replay", fixture.default_db_name());
+    let sql = format!("select * from {table} where b % 2 = 0 limit 7");
+    // No remote servers listen on these addresses: the distributed plan must
+    // use the coordinator-local scan on a hit, not open an exchange.
+    let cluster = ClusterDescriptor::new()
+        .with_node_info("local", "127.0.0.1:1", "cluster", "warehouse")
+        .with_node_info("remote", "127.0.0.1:2", "cluster", "warehouse")
+        .with_local_id("local");
+    for (warm, distributed) in [(false, false), (true, false), (true, true)] {
+        let ctx = if distributed {
+            fixture.new_query_ctx_with_cluster(cluster.clone()).await?
+        } else {
+            fixture.new_query_ctx().await?
+        };
+        let result = DataBlock::concat(&run_limit_query(ctx.clone(), &sql).await?)?;
+        assert_eq!(result.num_rows(), 7);
+        for row in 0..7 {
+            assert!(
+                matches!(result.columns()[1].index(row), Some(ScalarRef::Number(NumberScalar::UInt64(v))) if v % 2 == 0)
+            );
+        }
+        let filters = ctx.get_runtime_scan_filters(0);
+        let replay = filters.partition_replay().expect("filtered LIMIT");
+        assert_eq!(replay.preferred_parts.is_some(), warm);
+        if warm {
+            assert!((1..=7).contains(&replay.candidate_count()));
+            assert_eq!(replay.decision(), ReplayDecision::Satisfied);
+            assert_eq!(
+                ctx.get_pruned_partitions_stats()
+                    .values()
+                    .next()
+                    .unwrap()
+                    .pruning_stats
+                    .segments_range_pruning_before,
+                0
+            );
+        }
+    }
+    fixture
+        .execute_command(&format!("insert into {table} values (1, 64)"))
+        .await?;
+    let ctx = fixture.new_query_ctx().await?;
+    run_limit_query(ctx.clone(), &sql).await?;
+    assert!(
+        ctx.get_runtime_scan_filters(0)
+            .partition_replay()
+            .unwrap()
+            .preferred_parts
+            .is_none(),
+        "snapshot changes must miss"
+    );
+    Ok(())
+}
+
 /// Exercise the physical replay scan and its real downstream predicates, not
 /// just the prune pipeline's stop/resume signal.
 #[tokio::test(flavor = "multi_thread")]

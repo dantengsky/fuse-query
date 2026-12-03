@@ -52,6 +52,7 @@ pub fn row_fetch_processor(
     projection: Projection,
     need_wrap_nullable: bool,
     io_semaphore: Arc<Semaphore>,
+    winners: Option<Arc<super::WinningBlockRecorder>>,
 ) -> Result<RowFetcher> {
     let table = ctx.build_table_from_source_plan(source)?;
     let fuse_table = table
@@ -95,6 +96,7 @@ pub fn row_fetch_processor(
                         max_threads,
                         io_semaphore.clone(),
                         query_id.clone(),
+                        winners.clone(),
                     ),
                     need_wrap_nullable,
                     fetched_data_types.clone(),

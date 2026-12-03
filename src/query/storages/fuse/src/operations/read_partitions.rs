@@ -251,7 +251,13 @@ impl FuseTable {
                     )
                 });
 
-        if ctx.get_settings().get_enable_prune_cache()? {
+        // A complete entry may contain many false positives. Prefer the small
+        // global witness when available; on short replay use normal pruning.
+        let runtime_filters = ctx.get_runtime_scan_filters(plan.scan_id);
+        let has_winners = runtime_filters
+            .partition_replay()
+            .is_some_and(|r| r.preferred_parts.is_some());
+        if ctx.get_settings().get_enable_prune_cache()? && !has_winners {
             if let Some((stat, part)) = Self::check_prune_cache(&derterministic_cache_key) {
                 ctx.set_pruned_partitions_stats(plan_id, stat);
                 let sender = part_info_tx.clone();

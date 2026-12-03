@@ -21,12 +21,15 @@ use databend_common_exception::Result;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline_transforms::create_dummy_item;
 use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
+use databend_common_storages_fuse::operations::WinningBlockKey;
+use databend_common_storages_fuse::operations::WinningBlockRecorder;
 use databend_common_storages_fuse::operations::row_fetch_processor;
 use itertools::Itertools;
 
@@ -49,6 +52,8 @@ pub struct RowFetch {
     // projection on the source table schema.
     pub cols_to_fetch: Projection,
     pub row_id_col_offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) winning_key: Option<WinningBlockKey>,
     pub fetched_fields: Vec<DataField>,
     pub need_wrap_nullable: bool,
     /// When true, a block_id repartition is inserted before RowFetch to reduce
@@ -113,6 +118,7 @@ impl IPhysicalPlan for RowFetch {
             source: self.source.clone(),
             cols_to_fetch: self.cols_to_fetch.clone(),
             row_id_col_offset: self.row_id_col_offset,
+            winning_key: self.winning_key.clone(),
             fetched_fields: self.fetched_fields.clone(),
             need_wrap_nullable: self.need_wrap_nullable,
             enable_block_id_repartition: self.enable_block_id_repartition,
@@ -125,6 +131,21 @@ impl IPhysicalPlan for RowFetch {
 
         let max_threads = builder.settings.get_max_threads()? as usize;
         let io_semaphore = builder.ctx.get_row_fetch_io_semaphore(max_threads);
+        let winners = self
+            .winning_key
+            .clone()
+            .map(WinningBlockRecorder::new)
+            .map(Arc::new);
+        if let Some(recorder) = winners.clone() {
+            builder
+                .main_pipeline
+                .set_on_finished(move |info: &ExecutionInfo| {
+                    if info.res.is_ok() {
+                        recorder.publish();
+                    }
+                    Ok(())
+                });
+        }
         let processor = row_fetch_processor(
             builder.ctx.clone(),
             self.row_id_col_offset,
@@ -132,6 +153,7 @@ impl IPhysicalPlan for RowFetch {
             self.cols_to_fetch.clone(),
             self.need_wrap_nullable,
             io_semaphore,
+            winners,
         )?;
 
         if !MutationSplit::check_physical_plan(&self.input) {

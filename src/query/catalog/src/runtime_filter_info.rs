@@ -351,6 +351,9 @@ pub enum ReplayDecision {
 /// Capability shared only by the eligible LIMIT and its scan. A cache miss
 /// still permits recording candidates, but does not arm the wait in sources.
 pub struct PartitionReplay {
+    /// Coordinator-selected final-row blocks. Only consumed by a compatible
+    /// pruning pipeline; not armed until its fallback gate is installed.
+    pub preferred_parts: Option<Partitions>,
     parts: parking_lot::Mutex<Option<Partitions>>,
     decision: Sender<ReplayDecision>,
     candidate_count: AtomicU64,
@@ -412,8 +415,13 @@ impl RuntimeLimitFilter {
     }
 
     pub fn with_partition_replay() -> Self {
+        Self::with_preferred_partitions(None)
+    }
+
+    pub fn with_preferred_partitions(preferred_parts: Option<Partitions>) -> Self {
         Self {
             replay: Some(PartitionReplay {
+                preferred_parts,
                 parts: Default::default(),
                 decision: watch::channel(ReplayDecision::Pending).0,
                 candidate_count: AtomicU64::new(0),

@@ -56,8 +56,11 @@ impl LimitPruneHint {
             block_ids: Default::default(),
             decision: None,
         };
-        if let Some(entry) = cache.get(&hint.key) {
-            let parts = &entry.1;
+        let parts = replay
+            .preferred_parts
+            .clone()
+            .or_else(|| cache.get(&hint.key).map(|entry| entry.1.clone()));
+        if let Some(parts) = parts {
             let ids = parts
                 .partitions
                 .iter()
@@ -70,7 +73,7 @@ impl LimitPruneHint {
                 );
                 hint.replayed = parts.clone();
                 hint.block_ids = ids;
-                hint.decision = Some(replay.install(parts.clone()));
+                hint.decision = Some(replay.install(parts));
             }
         }
         Some(hint)

@@ -42,6 +42,7 @@ use databend_storages_common_cache::CacheValue;
 use databend_storages_common_cache::InMemoryLruCache;
 use databend_storages_common_cache::LoadParams;
 use databend_storages_common_io::ReadSettings;
+use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::Compression;
@@ -116,6 +117,7 @@ impl RowsFetchMetadata for RowsFetchMetadataImpl {
 
 pub(super) struct ParquetRowsFetcher {
     query_id: String,
+    winners: Option<Arc<super::WinningBlockRecorder>>,
     snapshot: Option<Arc<TableSnapshot>>,
     table: Arc<FuseTable>,
     projection: Projection,
@@ -258,7 +260,7 @@ impl RowsFetcher for ParquetRowsFetcher {
             let mut prefixes = Vec::with_capacity(block_ids.len());
             let mut block_metas = Vec::with_capacity(block_ids.len());
             for block_id in block_ids {
-                let (_, block) = split_prefix(block_id);
+                let (segment, block) = split_prefix(block_id);
                 if block as usize >= blocks.len() {
                     return Err(ErrorCode::Internal(format!(
                         "RowFetch block ID {block} is out of bounds for {} blocks",
@@ -267,6 +269,30 @@ impl RowsFetcher for ParquetRowsFetcher {
                 }
                 let block_idx = block_idx_in_segment(blocks.len(), block as usize);
                 let block_meta = blocks[block_idx].clone();
+                if let Some(winners) = &self.winners {
+                    winners.record_block(block_id, || {
+                        let index = BlockMetaIndex {
+                            segment_idx: segment as usize,
+                            block_idx,
+                            block_id: block as usize,
+                            page_size: block_meta.page_size() as usize,
+                            block_location: block_meta.location.0.clone(),
+                            segment_location: snapshot.segments[segment as usize].0.clone(),
+                            snapshot_location: Some(winners.snapshot().to_owned()),
+                            range: None,
+                            matched_rows: None,
+                            matched_scores: None,
+                            vector_scores: None,
+                            virtual_block_meta: None,
+                        };
+                        FuseTable::all_columns_part(
+                            Some(&self.schema),
+                            &Some(index),
+                            &None,
+                            &block_meta,
+                        )
+                    });
+                }
                 prefixes.push(block_id);
                 block_metas.push(block_meta);
             }
@@ -307,6 +333,9 @@ impl RowsFetcher for ParquetRowsFetcher {
         row_ids: &[u64],
         metadata: HashMap<u64, Self::Metadata>,
     ) -> Result<DataBlock> {
+        if let Some(winners) = &self.winners {
+            winners.record_rows(row_ids);
+        }
         let block_count = metadata.len();
         let estimated_bytes = metadata
             .values()
@@ -442,12 +471,14 @@ impl ParquetRowsFetcher {
         max_threads: usize,
         io_semaphore: Arc<Semaphore>,
         query_id: String,
+        winners: Option<Arc<super::WinningBlockRecorder>>,
     ) -> Self {
         let schema = table.schema();
         let operator = table.operator.clone();
         let segment_reader = MetaReaders::segment_info_reader(operator, schema.clone());
         ParquetRowsFetcher {
             query_id,
+            winners,
             table,
             snapshot: None,
             segment_reader,

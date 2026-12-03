@@ -70,6 +70,8 @@ pub struct Limit {
     pub input: PhysicalPlan,
     pub limit: Option<usize>,
     pub offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) winning_parts: Option<Partitions>,
 
     // Only used for explain
     pub stat_info: Option<PlanStatsInfo>,
@@ -131,6 +133,7 @@ impl IPhysicalPlan for Limit {
             input,
             limit: self.limit,
             offset: self.offset,
+            winning_parts: self.winning_parts.clone(),
             stat_info: self.stat_info.clone(),
         })
     }
@@ -149,7 +152,9 @@ impl IPhysicalPlan for Limit {
                             .as_ref()
                             .is_some_and(|p| p.filters.is_some());
                         let limit_filter = Arc::new(if self.offset == 0 && filtered {
-                            RuntimeLimitFilter::with_partition_replay()
+                            RuntimeLimitFilter::with_preferred_partitions(
+                                self.winning_parts.clone(),
+                            )
                         } else {
                             RuntimeLimitFilter::new()
                         });
@@ -309,6 +314,7 @@ impl PhysicalPlanBuilder {
             input: input_plan,
             limit: limit.limit,
             offset: limit.offset,
+            winning_parts: None,
             stat_info: Some(stat_info.clone()),
             meta: PhysicalPlanMeta::new("Limit"),
         });
@@ -481,6 +487,7 @@ impl PhysicalPlanBuilder {
                 input: plan,
                 source: Box::new(source_info),
                 row_id_col_offset,
+                winning_key: None,
                 cols_to_fetch,
                 fetched_fields,
                 need_wrap_nullable: false,
