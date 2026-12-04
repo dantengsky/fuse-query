@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_base::base::GlobalInstance;
-use databend_common_base::base::mask_connection_info;
+use databend_common_base::base::mask_log_sql;
 use databend_common_base::headers::HEADER_QUERY_ID;
 use databend_common_base::headers::HEADER_QUERY_PAGE_ROWS;
 use databend_common_base::headers::HEADER_QUERY_STATE;
@@ -727,10 +727,11 @@ pub(crate) async fn query_handler(
             .map(|s| format!("(client_session_id={s})"))
             .unwrap_or("".to_string());
         info!(
-            "New query request{}{}: {}",
+            "New query request{}{}: {:?}",
             agent_info,
             client_session_id_info,
-            mask_connection_info(&format!("{:?}", req))
+            // `HttpQueryRequest`'s Debug masks the SQL.
+            req
         );
         let sql = req.sql.clone();
 
@@ -839,7 +840,7 @@ pub(crate) async fn query_handler(
                     &resp.state,
                     rows,
                     next_page,
-                    mask_connection_info(&sql)
+                    mask_log_sql(&sql)
                 );
                 query
                     .update_expire_time(false, resp.is_data_drained())

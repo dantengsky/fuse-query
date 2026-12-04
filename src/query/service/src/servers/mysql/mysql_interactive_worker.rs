@@ -19,6 +19,7 @@ use std::time::Instant;
 use databend_common_base::base::BuildInfoRef;
 use databend_common_base::base::convert_byte_size;
 use databend_common_base::base::convert_number_size;
+use databend_common_base::base::mask_log_sql;
 use databend_common_base::runtime::MemStat;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
@@ -267,7 +268,7 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for InteractiveWorke
 
                 if let Err(cause) = write_result {
                     self.base.session.txn_mgr().lock().set_fail();
-                    let suffix = format!("(while in query {})", query);
+                    let suffix = format!("(while in query {})", mask_log_sql(query));
                     write_result = Err(cause.add_message_back(suffix));
                 }
                 observe_mysql_process_request_duration(instant.elapsed());
@@ -402,7 +403,7 @@ impl InteractiveWorkerBase {
     ) -> Result<(QueryResult, Option<OutputFormatSettings>)> {
         match self.federated_server_command_check(query) {
             Some((schema, data_block)) => {
-                info!("Federated query: {}", query);
+                info!("Federated query: {}", mask_log_sql(query));
                 if data_block.num_rows() > 0 {
                     info!("Federated response: {:?}", data_block);
                 }
@@ -423,7 +424,7 @@ impl InteractiveWorkerBase {
                 ))
             }
             None => {
-                info!("Normal query: {}", query);
+                info!("Normal query: {}", mask_log_sql(query));
                 let context = self.session.create_query_context(self.version).await?;
                 context.update_init_query_id(query_id);
                 let mut tracking_payload = ThreadTracker::new_tracking_payload();

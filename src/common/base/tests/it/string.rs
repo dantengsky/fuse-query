@@ -109,6 +109,78 @@ fn test_mask_connection_info() {
 }
 
 #[test]
+fn test_mask_log_sql() {
+    let cases = [
+        // Statements without credentials are untouched.
+        (
+            "SELECT a, b FROM t WHERE c = 'x'",
+            "SELECT a, b FROM t WHERE c = 'x'",
+        ),
+        (
+            "CREATE USER u IDENTIFIED BY 'pass''word' WITH DEFAULT_ROLE = 'r'",
+            "CREATE USER u IDENTIFIED BY '******' WITH DEFAULT_ROLE = 'r'",
+        ),
+        (
+            "alter user u identified with sha256_password by 'pa\\'ss' ",
+            "alter user u identified with sha256_password by '******' ",
+        ),
+        // Lower case, `)` inside a quoted value, and the `=>` form.
+        (
+            "copy into t from 's3://b/p' connection=(secret_access_key='a)b' region='r') pattern='.*'",
+            "copy into t from 's3://b/p' CONNECTION = (***masked***) pattern='.*'",
+        ),
+        (
+            "SELECT * FROM 's3://b/p' (CONNECTION => (SECRET_ACCESS_KEY => 'sk'), PATTERN => 'x')",
+            "SELECT * FROM 's3://b/p' (CONNECTION => (***masked***), PATTERN => 'x')",
+        ),
+        // Predicates on columns named like credentials are user data.
+        (
+            "SELECT * FROM t WHERE token = 'abc' AND password = 'x' AND api_key = \"k\"",
+            "SELECT * FROM t WHERE token = 'abc' AND password = 'x' AND api_key = \"k\"",
+        ),
+        (
+            "UPDATE t SET secret = 's' WHERE access_key_id = 'ak'",
+            "UPDATE t SET secret = 's' WHERE access_key_id = 'ak'",
+        ),
+        // Credential options of CREATE CONNECTION, and the license setting.
+        (
+            "create or replace connection c storage_type = 's3' secret_access_key = 'sk' endpoint_url = 'http://e'",
+            "create or replace connection c storage_type = 's3' secret_access_key = '******' endpoint_url = 'http://e'",
+        ),
+        (
+            "CREATE CONNECTION c STORAGE_TYPE = 's3' ACCESS_KEY_ID = 'ak' SECRET_ACCESS_KEY = 'sk' REGION = 'r'",
+            "CREATE CONNECTION c STORAGE_TYPE = 's3' ACCESS_KEY_ID = '******' SECRET_ACCESS_KEY = '******' REGION = 'r'",
+        ),
+        (
+            "ALTER TABLE t CONNECTION = (access_key_id = 'ak' secret_access_key = 'sk')",
+            "ALTER TABLE t CONNECTION = (***masked***)",
+        ),
+        (
+            "SET GLOBAL enterprise_license = 'lic'",
+            "SET GLOBAL enterprise_license = '******'",
+        ),
+        // Unterminated quotes are masked up to the end.
+        (
+            "CREATE USER u IDENTIFIED BY 'pass word",
+            "CREATE USER u IDENTIFIED BY '******'",
+        ),
+        (
+            "CREATE STAGE s URL = 's3://b' CONNECTION = (SECRET_ACCESS_KEY = 'sk",
+            "CREATE STAGE s URL = 's3://b' CONNECTION = (***masked***)",
+        ),
+    ];
+    for (sql, expect) in cases {
+        assert_eq!(expect, mask_log_sql(sql), "sql: {sql}");
+    }
+
+    let masked = mask_log_sql(
+        "CREATE STAGE s URL='s3://b' CONNECTION=(ACCESS_KEY_ID='AKIDEXAMPLE' SECRET_ACCESS_KEY='sk-secret'); CREATE USER u IDENTIFIED BY 'pw-secret'",
+    );
+    assert!(!masked.contains("secret'"), "{masked}");
+    assert!(!masked.contains("AKIDEXAMPLE"), "{masked}");
+}
+
+#[test]
 fn test_short_sql() {
     let max_length: u64 = 128;
     // Test case 1: SQL query shorter than 128 characters

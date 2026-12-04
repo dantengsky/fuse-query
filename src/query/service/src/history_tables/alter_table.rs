@@ -129,7 +129,8 @@ pub async fn should_reset(
     if current_storage_params.is_none() && connection.is_some() {
         info!(
             "Converting internal table to external table, current None vs new {:?}",
-            connection
+            // The connection params hold plain credentials, log the location only.
+            connection.as_ref().map(|c| &c.uri)
         );
         return Ok(true);
     }
