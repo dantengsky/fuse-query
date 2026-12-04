@@ -65,6 +65,7 @@ use arrow_flight::PutResult;
 use arrow_flight::SchemaAsIpc;
 use arrow_flight::Ticket;
 use arrow_ipc::writer::IpcWriteOptions;
+use databend_common_base::base::mask_log_sql;
 use databend_common_base::base::uuid::Uuid;
 use databend_common_expression::DataSchema;
 use futures::Stream;
@@ -212,7 +213,10 @@ impl FlightSqlService for FlightSqlServiceImpl {
         query: CommandStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> std::result::Result<Response<FlightInfo>, Status> {
-        info!("get_flight_info_sql_info(query={})", query.query);
+        info!(
+            "get_flight_info_sql_info(query={})",
+            mask_log_sql(&query.query)
+        );
         let _session = self.get_session(&request)?;
         Ok(simple_flight_info(query))
     }
@@ -509,7 +513,10 @@ impl FlightSqlService for FlightSqlServiceImpl {
     ) -> std::result::Result<i64, Status> {
         let session = self.get_session(&request)?;
         let query = ticket.query;
-        info!("do_put_statement_update with query = {query}");
+        info!(
+            "do_put_statement_update with query = {}",
+            mask_log_sql(&query)
+        );
 
         let (plan, plan_extras) = self
             .plan_sql(&session, &query)
@@ -587,7 +594,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
             .map_err(|e| status!("Error getting result schema", e))?;
         info!(
             "do_action_create_prepared_statement with handler={handle} query={:?}",
-            query.query
+            mask_log_sql(&query.query)
         );
         // JDBC client use call put when schema.fields == 0
         let data_schema = if plan.0.has_result_set() {
@@ -597,7 +604,7 @@ impl FlightSqlService for FlightSqlServiceImpl {
         };
         info!(
             "do_action_create_prepared_statement with handler={handle}, query={:?}, return schema={data_schema:?}",
-            query.query
+            mask_log_sql(&query.query)
         );
         let schema = (&*data_schema).into();
         self.statements.insert(handle, plan);

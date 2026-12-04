@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_stream::stream;
+use databend_common_base::base::mask_log_sql;
 use databend_common_base::base::short_sql;
 use databend_common_base::base::tokio::task::JoinHandle;
 use databend_common_base::runtime::TrySpawn;
@@ -63,7 +64,7 @@ use crate::sessions::SessionType;
 use crate::sessions::TableContext;
 
 // accept all clickhouse params, so they do not go to settings.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize)]
 pub struct StatementHandlerParams {
     query: Option<String>,
     #[allow(unused)]
@@ -90,6 +91,28 @@ pub struct StatementHandlerParams {
     with_stacktrace: Option<u8>,
     #[serde(flatten)]
     settings: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for StatementHandlerParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("StatementHandlerParams")
+            // The `query` URL parameter may hold credentials, mask it for logs.
+            .field("query", &self.query.as_deref().map(mask_log_sql))
+            .field("query_id", &self.query_id)
+            .field("database", &self.database)
+            .field("default_format", &self.default_format)
+            .field("compress", &self.compress)
+            .field("decompress", &self.decompress)
+            .field("buffer_size", &self.buffer_size)
+            .field("max_result_bytes", &self.max_result_bytes)
+            .field("wait_end_of_query", &self.wait_end_of_query)
+            .field("session_id", &self.session_id)
+            .field("session_check", &self.session_check)
+            .field("session_timeout", &self.session_timeout)
+            .field("with_stacktrace", &self.with_stacktrace)
+            .field("settings", &self.settings)
+            .finish()
+    }
 }
 
 impl StatementHandlerParams {
@@ -329,10 +352,11 @@ pub async fn clickhouse_handler_post(
         let n = 64;
         // other parts of the request already logged in middleware
         let len = sql.len();
+        let masked_sql = mask_log_sql(&sql);
         let msg = if len > n {
-            format!("{}...(omit {} bytes)", short_sql(sql.clone()), len - n)
+            format!("{}...(omit {} bytes)", short_sql(masked_sql), len - n)
         } else {
-            sql.to_string()
+            masked_sql
         };
         info!("receive clickhouse http post, (query + body) = {}", &msg);
 
@@ -440,5 +464,23 @@ fn get_format_with_default(
     match format {
         None => Ok(default_format),
         Some(name) => ClickhouseFormatType::parse_clickhouse_format(&name).map_err(BadRequest),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StatementHandlerParams;
+
+    #[test]
+    fn debug_masks_query_credentials() {
+        let params: StatementHandlerParams = serde_json::from_value(serde_json::json!({
+            "query": "CREATE USER u IDENTIFIED BY 'query_pwd'",
+            "database": "db1",
+        }))
+        .unwrap();
+        let logged = format!("{params:?}");
+        assert!(logged.contains("CREATE USER u IDENTIFIED BY"), "{logged}");
+        assert!(logged.contains("db1"), "{logged}");
+        assert!(!logged.contains("query_pwd"), "{logged}");
     }
 }

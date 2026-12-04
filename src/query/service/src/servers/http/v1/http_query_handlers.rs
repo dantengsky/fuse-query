@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use databend_common_base::base::mask_connection_info;
+use databend_common_base::base::mask_log_sql;
 use databend_common_base::headers::HEADER_QUERY_ID;
 use databend_common_base::headers::HEADER_QUERY_PAGE_ROWS;
 use databend_common_base::headers::HEADER_QUERY_STATE;
@@ -363,7 +363,8 @@ pub(crate) async fn query_handler(
     async {
         let agent_info = ctx.user_agent.as_ref().map(|s|(format!("(from {s})"))).unwrap_or("".to_string());
         let client_session_id_info = ctx.client_session_id.as_ref().map(|s|(format!("(client_session_id={s})"))).unwrap_or("".to_string());
-        info!("http query new request{}{}: {}", agent_info, client_session_id_info, mask_connection_info(&format!("{:?}", req)));
+        // `HttpQueryRequest`'s Debug masks the SQL.
+        info!("http query new request{}{}: {:?}", agent_info, client_session_id_info, req);
         let http_query_manager = HttpQueryManager::instance();
         let sql = req.sql.clone();
 
@@ -388,7 +389,7 @@ pub(crate) async fn query_handler(
                     Some(p) => (p.page.data.num_rows(), p.next_page_no),
                 };
                 info!( "http query initial response to http query_id={}, state={:?}, rows={}, next_page={:?}, sql='{}'",
-                        &query.id, &resp.state, rows, next_page, mask_connection_info(&sql)
+                        &query.id, &resp.state, rows, next_page, mask_log_sql(&sql)
                     );
                 query.update_expire_time(false).await;
                 Ok(QueryResponse::from_internal(query.id.to_string(), resp, false).into_response())

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::string::FromUtf8Error;
+use std::sync::LazyLock;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -188,6 +189,65 @@ pub fn mask_connection_info(sql: &str) -> String {
         .to_string();
 
     masked_sql
+}
+
+// A single- or double-quoted SQL string, with `\x`, `''` and `""` escapes.
+const QUOTED: &str = r#"'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*""#;
+
+/// Mask credentials in a SQL text that is about to be written to a log.
+///
+/// This is a text-level, best-effort masker for raw SQL that has not been
+/// parsed (or failed to parse). It masks:
+/// - `CONNECTION = (...)` / `CONNECTION => (...)` blocks, case-insensitively;
+/// - the password of `IDENTIFIED [WITH <type>] BY '<password>'`;
+/// - the credential options of a `CREATE CONNECTION` statement;
+/// - the value of `enterprise_license = '<license>'`.
+///
+/// Ordinary predicates such as `WHERE token = 'x'` are kept as is: a
+/// `<key> = '<value>'` pair is only masked after `CREATE CONNECTION`.
+/// An unterminated quote is masked up to the end of the text. The result is
+/// for logs only and may not be valid SQL.
+pub fn mask_log_sql(sql: &str) -> String {
+    static RE_CONNECTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?is)(?-u:\b)CONNECTION\s*(=>|=)\s*\((?:(?:[^()'"]|{QUOTED})*\)|[^)]*\)|.*)"#
+        ))
+        .unwrap()
+    });
+    static RE_IDENTIFIED_BY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?is)(?-u:\b)(IDENTIFIED\s+(?:WITH\s+\w+\s+)?BY\s+)(?:{QUOTED}|['"].*)"#
+        ))
+        .unwrap()
+    });
+    static RE_LICENSE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?is)(?-u:\b)(enterprise_license\s*(?:=>|=)\s*)(?:{QUOTED}|['"].*)"#
+        ))
+        .unwrap()
+    });
+    static RE_CREATE_CONNECTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)(?-u:\b)CREATE\s+(?:OR\s+REPLACE\s+)?CONNECTION(?-u:\b)").unwrap()
+    });
+    // Only applied to the text that follows `CREATE CONNECTION`.
+    static RE_CONNECTION_OPTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?is)(?-u:\b)(\w*(?:secret|password|passwd|token|credential|access_key|account_key|master_key|private_key|api_key|delegation)\w*\s*(?:=>|=)\s*)(?:{QUOTED}|['"].*)"#
+        ))
+        .unwrap()
+    });
+
+    let masked = RE_CONNECTION.replace_all(sql, "CONNECTION ${1} (***masked***)");
+    let masked = RE_IDENTIFIED_BY.replace_all(&masked, "${1}'******'");
+    let masked = RE_LICENSE.replace_all(&masked, "${1}'******'");
+    match RE_CREATE_CONNECTION.find(&masked) {
+        None => masked.into_owned(),
+        Some(m) => {
+            let (head, options) = masked.split_at(m.end());
+            let options = RE_CONNECTION_OPTION.replace_all(options, "${1}'******'");
+            format!("{head}{options}")
+        }
+    }
 }
 
 /// Maximum length of the SQL query to be displayed or log.

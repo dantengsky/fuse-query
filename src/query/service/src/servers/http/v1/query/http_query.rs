@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use databend_common_base::base::mask_log_sql;
 use databend_common_base::base::short_sql;
 use databend_common_base::base::tokio::sync::Mutex as TokioMutex;
 use databend_common_base::base::tokio::sync::RwLock;
@@ -130,7 +131,8 @@ impl Debug for HttpQueryRequest {
         f.debug_struct("HttpQueryRequest")
             .field("session_id", &self.session_id)
             .field("session", &self.session)
-            .field("sql", &short_sql(self.sql.clone()))
+            // Mask before Debug escapes quotes, and before truncation.
+            .field("sql", &short_sql(mask_log_sql(&self.sql)))
             .field("pagination", &self.pagination)
             .field("string_fields", &self.string_fields)
             .field("stage_attachment", &self.stage_attachment)
@@ -485,8 +487,8 @@ impl HttpQuery {
 
         let session_id = session.get_id().clone();
         let node_id = ctx.get_cluster().local_id.clone();
-        let sql = &request.sql;
-        info!(query_id = query_id, session_id = session_id, node_id = node_id, sql = sql; "create query");
+        let masked_sql = mask_log_sql(&request.sql);
+        info!(query_id = query_id, session_id = session_id, node_id = node_id, sql = masked_sql.as_str(); "create query");
 
         // Stage attachment is used to carry the data payload to the INSERT/REPLACE statements.
         // When stage attachment is specified, the query may looks like `INSERT INTO mytbl VALUES;`,
@@ -825,5 +827,23 @@ impl HttpQuery {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HttpQueryRequest;
+
+    #[test]
+    fn debug_masks_sql_credentials() {
+        let request: HttpQueryRequest = serde_json::from_value(serde_json::json!({
+            "sql": "create user u identified by 'request_pwd'; \
+                    COPY INTO t FROM 's3://b/p' connection = (secret_access_key = \"conn_pwd\")",
+        }))
+        .unwrap();
+        let logged = format!("{request:?}");
+        assert!(logged.contains("create user u identified by"), "{logged}");
+        assert!(!logged.contains("request_pwd"), "{logged}");
+        assert!(!logged.contains("conn_pwd"), "{logged}");
     }
 }
