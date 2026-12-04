@@ -31,6 +31,7 @@ use databend_common_users::EnsureUser;
 use databend_query::servers::http::error::QueryError;
 use databend_query::servers::http::middleware::get_client_ip;
 use databend_query::servers::http::middleware::json_response;
+use databend_query::servers::http::middleware::sanitize_request_headers;
 use databend_query::servers::http::v1::make_page_uri;
 use databend_query::servers::http::v1::query_route;
 use databend_query::servers::http::v1::ExecuteStateKind;
@@ -1678,6 +1679,36 @@ fn test_parse_ip() -> Result<()> {
         .finish();
     let ip = get_client_ip(&req);
     assert_eq!(ip, Some("1.2.3.4".to_string()));
+    Ok(())
+}
+
+#[test]
+fn test_sanitize_request_headers_masks_sensitive_values() -> Result<()> {
+    let mut headers = poem::http::HeaderMap::new();
+    headers.insert("authorization", "Bearer secret".parse().unwrap());
+    headers.insert("proxy-authorization", "Basic secret".parse().unwrap());
+    headers.insert("cookie", "session=secret".parse().unwrap());
+    headers.insert("x-clickhouse-key", "secret-key".parse().unwrap());
+    headers.insert("x-databend-sql", "SELECT 'secret'".parse().unwrap());
+    headers.insert("x-clickhouse-user", "databend".parse().unwrap());
+
+    let sanitized = sanitize_request_headers(&headers);
+
+    let masked = "******".to_string();
+    for name in [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-clickhouse-key",
+        "x-databend-sql",
+    ] {
+        assert_eq!(sanitized.get(name), Some(&masked), "{name}");
+    }
+    assert_eq!(
+        sanitized.get("x-clickhouse-user"),
+        Some(&"databend".to_string())
+    );
+    assert!(!format!("{sanitized:?}").contains("secret"));
     Ok(())
 }
 

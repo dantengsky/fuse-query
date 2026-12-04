@@ -422,7 +422,15 @@ impl<E: Endpoint> Endpoint for HTTPSessionEndpoint<E> {
 }
 
 pub fn sanitize_request_headers(headers: &poem::http::HeaderMap) -> HashMap<String, String> {
-    let sensitive_headers = ["authorization", "x-clickhouse-key", "cookie"];
+    let sensitive_headers = [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-clickhouse-key",
+        // May contain a credential-bearing SQL statement, even when the
+        // endpoint eventually rejects it. Never log its original value.
+        "x-databend-sql",
+    ];
     headers
         .iter()
         .map(|(k, v)| {
