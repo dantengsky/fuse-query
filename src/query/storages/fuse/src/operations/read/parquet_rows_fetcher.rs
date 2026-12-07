@@ -42,7 +42,6 @@ use databend_storages_common_cache::CacheValue;
 use databend_storages_common_cache::InMemoryLruCache;
 use databend_storages_common_cache::LoadParams;
 use databend_storages_common_io::ReadSettings;
-use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::Compression;
@@ -271,24 +270,13 @@ impl RowsFetcher for ParquetRowsFetcher {
                 let block_meta = blocks[block_idx].clone();
                 if let Some(winners) = &self.winners {
                     winners.record_block(block_id, || {
-                        let index = BlockMetaIndex {
-                            segment_idx: segment as usize,
+                        super::winning_blocks::winner_part(
+                            &self.schema,
+                            winners.snapshot(),
+                            &snapshot.segments[segment as usize].0,
+                            segment as usize,
+                            block as usize,
                             block_idx,
-                            block_id: block as usize,
-                            page_size: block_meta.page_size() as usize,
-                            block_location: block_meta.location.0.clone(),
-                            segment_location: snapshot.segments[segment as usize].0.clone(),
-                            snapshot_location: Some(winners.snapshot().to_owned()),
-                            range: None,
-                            matched_rows: None,
-                            matched_scores: None,
-                            vector_scores: None,
-                            virtual_block_meta: None,
-                        };
-                        FuseTable::all_columns_part(
-                            Some(&self.schema),
-                            &Some(index),
-                            &None,
                             &block_meta,
                         )
                     });

@@ -910,6 +910,84 @@ async fn test_final_row_blocks_replay() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Non-lazy SELECT: the projected column is also the filter column. The
+/// original plan never had a RowFetch to tell the coordinator which rows won.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_plain_scan_final_blocks_replay() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let settings = ctx.get_session_settings();
+    settings.set_max_threads(2)?;
+    settings.set_setting("enable_query_result_cache".into(), "0".into())?;
+    settings.set_setting("lazy_read_threshold".into(), "0".into())?;
+    create_test_table(&fixture, ctx, "plain_winners", 48, 10).await?;
+    let table = format!("{}.plain_winners", fixture.default_db_name());
+    let sql = format!("select b from {table} where a = 1 and b % 2 = 0 limit 200");
+    let cluster = ClusterDescriptor::new()
+        .with_node_info("local", "127.0.0.1:1", "cluster", "warehouse")
+        .with_node_info("remote", "127.0.0.1:2", "cluster", "warehouse")
+        .with_local_id("local");
+    for (query, warm, distributed) in [
+        (sql.clone(), false, false),
+        (sql.clone(), true, true),
+        (sql.clone(), true, false),
+        (sql.replace("limit 200", "limit 201"), false, false),
+        (sql.replace("limit 200", "limit 201"), false, false),
+        (sql.replace("b % 2 = 0", "b = 0"), false, false),
+        (sql.replace("b % 2 = 0", "b = 0"), false, false),
+    ] {
+        let ctx = if distributed {
+            fixture.new_query_ctx_with_cluster(cluster.clone()).await?
+        } else {
+            fixture.new_query_ctx().await?
+        };
+        let result = DataBlock::concat(&run_limit_query(ctx.clone(), &query).await?)?;
+        assert_eq!(result.num_columns(), 1, "private row id escaped");
+        let few = query.contains("and b = 0");
+        assert_eq!(
+            result.num_rows(),
+            if few {
+                10
+            } else if query.ends_with("201") {
+                201
+            } else {
+                200
+            }
+        );
+        let mut counts = [0; 48];
+        for i in 0..result.num_rows() {
+            let Some(ScalarRef::Number(NumberScalar::UInt64(v))) = result.columns()[0].index(i)
+            else {
+                panic!("expected UInt64")
+            };
+            assert!(v % 2 == 0 && (!few || v == 0));
+            counts[v as usize] += 1;
+        }
+        assert!(counts.iter().all(|&c| c <= 10));
+        let filters = ctx.get_runtime_scan_filters(0);
+        let replay = filters.partition_replay().expect("eligible filter");
+        assert_eq!(replay.preferred_parts.is_some(), warm, "{query}");
+        if warm {
+            assert_eq!(replay.decision(), ReplayDecision::Satisfied);
+            assert!((20..=24).contains(&replay.candidate_count()));
+        }
+    }
+    fixture
+        .execute_command(&format!("insert into {table} values (1, 48)"))
+        .await?;
+    let ctx = fixture.new_query_ctx().await?;
+    run_limit_query(ctx.clone(), &sql).await?;
+    assert!(
+        ctx.get_runtime_scan_filters(0)
+            .partition_replay()
+            .unwrap()
+            .preferred_parts
+            .is_none()
+    );
+    Ok(())
+}
+
 /// Exercise the physical replay scan and its real downstream predicates, not
 /// just the prune pipeline's stop/resume signal.
 #[tokio::test(flavor = "multi_thread")]

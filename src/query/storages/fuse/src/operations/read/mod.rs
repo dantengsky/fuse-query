@@ -20,6 +20,7 @@ mod native_data_source_deserializer;
 mod parquet_data_source;
 mod parquet_data_source_deserializer;
 mod parquet_rows_fetcher;
+mod scan_winners;
 mod winning_blocks;
 
 pub use winning_blocks::WinningBlockKey;

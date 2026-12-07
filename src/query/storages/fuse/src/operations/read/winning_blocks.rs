@@ -19,9 +19,40 @@ use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::split_row_id;
+use databend_common_expression::TableSchemaRef;
 use databend_storages_common_cache::CacheAccessor;
 use databend_storages_common_cache::CachedObject;
+use databend_storages_common_pruner::BlockMetaIndex;
+use databend_storages_common_table_meta::meta::BlockMeta;
 use parking_lot::Mutex;
+
+use crate::FuseTable;
+
+pub(super) fn winner_part(
+    schema: &TableSchemaRef,
+    snapshot: &str,
+    location: &str,
+    segment_idx: usize,
+    block_id: usize,
+    block_idx: usize,
+    meta: &BlockMeta,
+) -> PartInfoPtr {
+    let index = BlockMetaIndex {
+        segment_idx,
+        block_idx,
+        block_id,
+        page_size: meta.page_size() as usize,
+        block_location: meta.location.0.clone(),
+        segment_location: location.to_owned(),
+        snapshot_location: Some(snapshot.to_owned()),
+        range: None,
+        matched_rows: None,
+        matched_scores: None,
+        vector_scores: None,
+        virtual_block_meta: None,
+    };
+    FuseTable::all_columns_part(Some(schema), &Some(index), &None, meta)
+}
 
 /// A coordinator-local entry in the existing bounded pruning cache. Neither a
 /// row cache nor a complete pruning result. Block descriptors must include the
