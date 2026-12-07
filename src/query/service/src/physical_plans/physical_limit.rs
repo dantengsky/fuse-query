@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -20,11 +21,13 @@ use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::NUM_ROW_ID_PREFIX_BITS;
 use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::split_row_id;
 use databend_common_catalog::runtime_filter_info::ReplayDecision;
 use databend_common_catalog::runtime_filter_info::RuntimeLimitFilter;
 use databend_common_catalog::table_context::TableContextRuntimeFilter;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Column;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
 use databend_common_expression::DataBlock;
@@ -34,8 +37,10 @@ use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::Scalar;
 use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::filters::TransformLimit;
@@ -47,6 +52,8 @@ use databend_common_sql::Symbol;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::SortDesc;
 use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_storages_fuse::operations::WinningBlockKey;
+use parking_lot::Mutex;
 
 use crate::physical_plans::Exchange;
 use crate::physical_plans::PhysicalPlanBuilder;
@@ -72,6 +79,8 @@ pub struct Limit {
     pub offset: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) winning_parts: Option<Partitions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) capture_winners: Option<WinningBlockKey>,
 
     // Only used for explain
     pub stat_info: Option<PlanStatsInfo>,
@@ -134,6 +143,7 @@ impl IPhysicalPlan for Limit {
             limit: self.limit,
             offset: self.offset,
             winning_parts: self.winning_parts.clone(),
+            capture_winners: self.capture_winners.clone(),
             stat_info: self.stat_info.clone(),
         })
     }
@@ -197,7 +207,49 @@ impl IPhysicalPlan for Limit {
                 )?))
             })?;
         }
+        if let Some(key) = &self.capture_winners {
+            let state = Arc::new(Mutex::new(ScanWinnerRows::default()));
+            builder
+                .main_pipeline
+                .add_transformer(|| RecordScanWinners(state.clone()));
+            let key = key.clone();
+            builder
+                .main_pipeline
+                .set_on_finished(move |info: &ExecutionInfo| {
+                    if info.res.is_ok() {
+                        let rows = std::mem::take(&mut *state.lock());
+                        key.record_scan_winners(rows.count, rows.prefixes);
+                    }
+                    Ok(())
+                });
+        }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ScanWinnerRows {
+    count: usize,
+    prefixes: BTreeSet<u64>,
+}
+
+struct RecordScanWinners(Arc<Mutex<ScanWinnerRows>>);
+
+impl Transform for RecordScanWinners {
+    const NAME: &'static str = "RecordScanWinners";
+    fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
+        let Some(Column::Number(NumberColumn::UInt64(ids))) =
+            block.columns().last().map(|entry| entry.to_column())
+        else {
+            return Err(ErrorCode::Internal(
+                "Missing UInt64 row id after filtered LIMIT",
+            ));
+        };
+        let mut rows = self.0.lock();
+        rows.count += block.num_rows();
+        rows.prefixes
+            .extend(ids.iter().map(|id| split_row_id(*id).0));
+        Ok(block)
     }
 }
 
@@ -315,6 +367,7 @@ impl PhysicalPlanBuilder {
             limit: limit.limit,
             offset: limit.offset,
             winning_parts: None,
+            capture_winners: None,
             stat_info: Some(stat_info.clone()),
             meta: PhysicalPlanMeta::new("Limit"),
         });

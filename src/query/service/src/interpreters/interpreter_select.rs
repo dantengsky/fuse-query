@@ -148,7 +148,8 @@ impl SelectInterpreter {
             crate::physical_plans::global_limit_blocks::prepare_global_limit_blocks(
                 self.ctx.as_ref(),
                 &mut physical_plan,
-            )?;
+            )
+            .await?;
         }
         let mut build_res = build_query_pipeline(
             &self.ctx,
