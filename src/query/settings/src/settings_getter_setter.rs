@@ -1054,6 +1054,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_prune_cache")? == 1)
     }
 
+    pub fn get_filtered_limit_replay_max_blocks(&self) -> Result<usize> {
+        Ok(self.try_get_u64("filtered_limit_replay_max_blocks")? as usize)
+    }
+
     pub fn get_enable_distributed_pruning(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_distributed_pruning")? == 1)
     }

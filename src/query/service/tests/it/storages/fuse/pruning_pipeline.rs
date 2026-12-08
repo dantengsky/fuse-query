@@ -854,25 +854,42 @@ async fn test_final_row_blocks_replay() -> anyhow::Result<()> {
     settings.set_max_threads(1)?;
     settings.set_max_storage_io_requests(1)?;
     settings.set_setting("enable_query_result_cache".into(), "0".into())?;
-    settings.set_setting("lazy_read_threshold".into(), "100".into())?;
+    settings.set_setting("lazy_read_threshold".into(), "400".into())?;
     create_test_table(&fixture, ctx, "winner_replay", 64, 10).await?;
     let table = format!("{}.winner_replay", fixture.default_db_name());
-    let sql = format!("select * from {table} where b % 2 = 0 limit 7");
+    // All 320 matches come from exactly 32 blocks, above the former 128-row gate.
+    let sql = format!("select * from {table} where b % 2 = 0 limit 320");
     // No remote servers listen on these addresses: the distributed plan must
     // use the coordinator-local scan on a hit, not open an exchange.
     let cluster = ClusterDescriptor::new()
         .with_node_info("local", "127.0.0.1:1", "cluster", "warehouse")
         .with_node_info("remote", "127.0.0.1:2", "cluster", "warehouse")
         .with_local_id("local");
-    for (warm, distributed) in [(false, false), (true, false), (true, true)] {
+    for (budget, warm, distributed) in [
+        (31, false, false),
+        (32, false, false), // the over-budget execution did not publish
+        (32, true, false),
+        (31, false, false), // do not replay the old 32-block descriptor list
+        (0, false, false),
+        (32, true, true),
+    ] {
+        settings.set_setting(
+            "filtered_limit_replay_max_blocks".into(),
+            budget.to_string(),
+        )?;
         let ctx = if distributed {
             fixture.new_query_ctx_with_cluster(cluster.clone()).await?
         } else {
             fixture.new_query_ctx().await?
         };
+        if distributed {
+            // Test a coordinator RowFetch, not the separate repartitioned RowFetch plan
+            // that the planner selects when LIMIT exceeds four local I/O waves.
+            settings.set_max_threads(80)?;
+        }
         let result = DataBlock::concat(&run_limit_query(ctx.clone(), &sql).await?)?;
-        assert_eq!(result.num_rows(), 7);
-        for row in 0..7 {
+        assert_eq!(result.num_rows(), 320);
+        for row in 0..result.num_rows() {
             assert!(
                 matches!(result.columns()[1].index(row), Some(ScalarRef::Number(NumberScalar::UInt64(v))) if v % 2 == 0)
             );
@@ -881,7 +898,7 @@ async fn test_final_row_blocks_replay() -> anyhow::Result<()> {
         let replay = filters.partition_replay().expect("filtered LIMIT");
         assert_eq!(replay.preferred_parts.is_some(), warm);
         if warm {
-            assert!((1..=7).contains(&replay.candidate_count()));
+            assert_eq!(replay.candidate_count(), 32);
             assert_eq!(replay.decision(), ReplayDecision::Satisfied);
             assert_eq!(
                 ctx.get_pruned_partitions_stats()
@@ -923,20 +940,28 @@ async fn test_plain_scan_final_blocks_replay() -> anyhow::Result<()> {
     settings.set_setting("lazy_read_threshold".into(), "0".into())?;
     create_test_table(&fixture, ctx, "plain_winners", 48, 10).await?;
     let table = format!("{}.plain_winners", fixture.default_db_name());
-    let sql = format!("select b from {table} where a = 1 and b % 2 = 0 limit 200");
+    // Exactly 24 matching blocks. LIMIT 240 should replay despite the old 200-row gate.
+    let sql = format!("select b from {table} where a = 1 and b % 2 = 0 limit 240");
     let cluster = ClusterDescriptor::new()
         .with_node_info("local", "127.0.0.1:1", "cluster", "warehouse")
         .with_node_info("remote", "127.0.0.1:2", "cluster", "warehouse")
         .with_local_id("local");
-    for (query, warm, distributed) in [
-        (sql.clone(), false, false),
-        (sql.clone(), true, true),
-        (sql.clone(), true, false),
-        (sql.replace("limit 200", "limit 201"), false, false),
-        (sql.replace("limit 200", "limit 201"), false, false),
-        (sql.replace("b % 2 = 0", "b = 0"), false, false),
-        (sql.replace("b % 2 = 0", "b = 0"), false, false),
+    for (query, budget, warm, distributed) in [
+        (sql.clone(), 0, false, false),
+        (sql.clone(), 23, false, false),
+        (sql.clone(), 24, false, false), // neither previous run published
+        (sql.clone(), 23, false, false), // reject cached prefixes before resolution
+        (sql.clone(), 24, true, true),
+        (sql.clone(), 23, false, false), // reject the resolved descriptor list too
+        (sql.clone(), 0, false, false),
+        (sql.clone(), 24, true, false),
+        (sql.replace("b % 2 = 0", "b = 0"), 24, false, false),
+        (sql.replace("b % 2 = 0", "b = 0"), 24, false, false),
     ] {
+        settings.set_setting(
+            "filtered_limit_replay_max_blocks".into(),
+            budget.to_string(),
+        )?;
         let ctx = if distributed {
             fixture.new_query_ctx_with_cluster(cluster.clone()).await?
         } else {
@@ -945,16 +970,7 @@ async fn test_plain_scan_final_blocks_replay() -> anyhow::Result<()> {
         let result = DataBlock::concat(&run_limit_query(ctx.clone(), &query).await?)?;
         assert_eq!(result.num_columns(), 1, "private row id escaped");
         let few = query.contains("and b = 0");
-        assert_eq!(
-            result.num_rows(),
-            if few {
-                10
-            } else if query.ends_with("201") {
-                201
-            } else {
-                200
-            }
-        );
+        assert_eq!(result.num_rows(), if few { 10 } else { 240 });
         let mut counts = [0; 48];
         for i in 0..result.num_rows() {
             let Some(ScalarRef::Number(NumberScalar::UInt64(v))) = result.columns()[0].index(i)
@@ -970,7 +986,7 @@ async fn test_plain_scan_final_blocks_replay() -> anyhow::Result<()> {
         assert_eq!(replay.preferred_parts.is_some(), warm, "{query}");
         if warm {
             assert_eq!(replay.decision(), ReplayDecision::Satisfied);
-            assert!((20..=24).contains(&replay.candidate_count()));
+            assert_eq!(replay.candidate_count(), 24);
         }
     }
     fixture

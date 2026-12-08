@@ -208,16 +208,18 @@ impl IPhysicalPlan for Limit {
             })?;
         }
         if let Some(key) = &self.capture_winners {
-            let state = Arc::new(Mutex::new(ScanWinnerRows::default()));
-            builder
-                .main_pipeline
-                .add_transformer(|| RecordScanWinners(state.clone()));
+            let state = Arc::new(Mutex::new(Some(ScanWinnerRows::default())));
+            builder.main_pipeline.add_transformer(|| RecordScanWinners {
+                state: state.clone(),
+                max_blocks: key.max_blocks,
+            });
             let key = key.clone();
             builder
                 .main_pipeline
                 .set_on_finished(move |info: &ExecutionInfo| {
-                    if info.res.is_ok() {
-                        let rows = std::mem::take(&mut *state.lock());
+                    if info.res.is_ok()
+                        && let Some(rows) = state.lock().take()
+                    {
                         key.record_scan_winners(rows.count, rows.prefixes);
                     }
                     Ok(())
@@ -233,11 +235,19 @@ struct ScanWinnerRows {
     prefixes: BTreeSet<u64>,
 }
 
-struct RecordScanWinners(Arc<Mutex<ScanWinnerRows>>);
+struct RecordScanWinners {
+    // None once a new distinct block would exceed the budget.
+    state: Arc<Mutex<Option<ScanWinnerRows>>>,
+    max_blocks: usize,
+}
 
 impl Transform for RecordScanWinners {
     const NAME: &'static str = "RecordScanWinners";
     fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
+        let mut state = self.state.lock();
+        let Some(rows) = state.as_mut() else {
+            return Ok(block);
+        };
         let Some(Column::Number(NumberColumn::UInt64(ids))) =
             block.columns().last().map(|entry| entry.to_column())
         else {
@@ -245,10 +255,14 @@ impl Transform for RecordScanWinners {
                 "Missing UInt64 row id after filtered LIMIT",
             ));
         };
-        let mut rows = self.0.lock();
         rows.count += block.num_rows();
-        rows.prefixes
-            .extend(ids.iter().map(|id| split_row_id(*id).0));
+        for prefix in ids.iter().map(|id| split_row_id(*id).0) {
+            if rows.prefixes.len() == self.max_blocks && !rows.prefixes.contains(&prefix) {
+                *state = None;
+                break;
+            }
+            rows.prefixes.insert(prefix);
+        }
         Ok(block)
     }
 }

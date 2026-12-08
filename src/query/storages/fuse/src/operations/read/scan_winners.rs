@@ -39,7 +39,7 @@ use crate::FuseTable;
 use crate::io::MetaReaders;
 
 // Unlike RowFetch, the coordinator doesn't have block metadata on a cold scan.
-// Keep only the final prefixes (at most 200 KiB across all entries), and don't
+// Keep only the budgeted final prefixes, and don't
 // fetch any extra metadata until a later query actually wants to replay them.
 struct Prefixes(Vec<u64>);
 impl From<Prefixes> for CacheValue<Prefixes> {
@@ -53,15 +53,13 @@ static PREFIXES: LazyLock<InMemoryLruCache<Prefixes>> = LazyLock::new(|| {
 });
 
 impl WinningBlockKey {
-    pub const MAX_SCAN_ROWS: usize = 200;
-
     pub fn scan_cache_enabled() -> bool {
         <(PartStatistics, Partitions)>::cache().is_some()
     }
 
     pub fn record_scan_winners(&self, rows: usize, prefixes: BTreeSet<u64>) {
         if rows == self.limit
-            && rows <= Self::MAX_SCAN_ROWS
+            && prefixes.len() <= self.max_blocks
             && !prefixes.is_empty()
             && prefixes.len() <= rows
         {
@@ -82,13 +80,15 @@ impl WinningBlockKey {
         let Some(cache) = <(PartStatistics, Partitions)>::cache() else {
             return Ok(None);
         };
-        if let Some(entry) = cache.get(&self.key) {
-            return Ok(Some(entry.1.clone()));
+        if let Some(parts) = self.lookup() {
+            return Ok(Some(parts));
         }
         let Some(prefixes) = PREFIXES.get(&self.key) else {
             return Ok(None);
         };
-        if table.snapshot_loc().as_ref() != Some(&self.snapshot) {
+        if prefixes.0.len() > self.max_blocks
+            || table.snapshot_loc().as_ref() != Some(&self.snapshot)
+        {
             return Ok(None);
         }
         let Some(snapshot) = table.read_table_snapshot().await? else {
@@ -145,7 +145,7 @@ impl WinningBlockKey {
                     ))
                 }
             })
-            .buffer_unordered(concurrency.clamp(1, Self::MAX_SCAN_ROWS))
+            .buffer_unordered(concurrency.max(1))
             .try_collect::<Vec<_>>()
             .await?;
         let Some(groups) = groups.into_iter().collect::<Option<Vec<_>>>() else {

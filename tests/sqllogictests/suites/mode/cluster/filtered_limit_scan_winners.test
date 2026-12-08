@@ -16,6 +16,20 @@ INSERT INTO filtered_limit_scan_winners VALUES (1), (4)
 statement ok
 INSERT INTO filtered_limit_scan_winners VALUES (1), (5)
 
+# A budget of two cannot hold the three distinct source blocks. It must not truncate the result.
+statement ok
+SET filtered_limit_replay_max_blocks = 2
+
+query I
+SELECT v FROM filtered_limit_scan_winners WHERE v = 1 LIMIT 3
+----
+1
+1
+1
+
+statement ok
+SET filtered_limit_replay_max_blocks = 3
+
 # The only visible column is the filter column: no lazy materialization or RowFetch.
 # The internal source identifier must survive a distributed LIMIT without changing the result schema.
 query I
@@ -31,6 +45,19 @@ SELECT v FROM filtered_limit_scan_winners WHERE v = 1 LIMIT 3
 1
 1
 1
+
+statement ok
+SET filtered_limit_replay_max_blocks = 0
+
+query I
+SELECT v FROM filtered_limit_scan_winners WHERE v = 1 LIMIT 3
+----
+1
+1
+1
+
+statement ok
+UNSET filtered_limit_replay_max_blocks
 
 statement ok
 DROP TABLE filtered_limit_scan_winners
