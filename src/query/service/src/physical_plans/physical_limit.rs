@@ -236,7 +236,7 @@ struct ScanWinnerRows {
 }
 
 struct RecordScanWinners {
-    // None once a new distinct block would exceed the budget.
+    // None if evidence is incomplete or exceeds the block budget.
     state: Arc<Mutex<Option<ScanWinnerRows>>>,
     max_blocks: usize,
 }
@@ -244,6 +244,9 @@ struct RecordScanWinners {
 impl Transform for RecordScanWinners {
     const NAME: &'static str = "RecordScanWinners";
     fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
+        if block.is_empty() {
+            return Ok(block);
+        }
         let mut state = self.state.lock();
         let Some(rows) = state.as_mut() else {
             return Ok(block);
@@ -251,9 +254,9 @@ impl Transform for RecordScanWinners {
         let Some(Column::Number(NumberColumn::UInt64(ids))) =
             block.columns().last().map(|entry| entry.to_column())
         else {
-            return Err(ErrorCode::Internal(
-                "Missing UInt64 row id after filtered LIMIT",
-            ));
+            *state = None;
+            log::warn!("Skipping global LIMIT source block recording: missing UInt64 row id");
+            return Ok(block);
         };
         rows.count += block.num_rows();
         for prefix in ids.iter().map(|id| split_row_id(*id).0) {
@@ -591,5 +594,52 @@ impl PhysicalPlanBuilder {
         }
 
         Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_catalog::plan::compute_row_id;
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::UInt32Type;
+    use databend_common_expression::types::UInt64Type;
+
+    use super::*;
+
+    fn recorder() -> RecordScanWinners {
+        RecordScanWinners {
+            state: Arc::new(Mutex::new(Some(ScanWinnerRows::default()))),
+            max_blocks: 2,
+        }
+    }
+
+    fn row(prefix: u64) -> DataBlock {
+        DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![compute_row_id(prefix, 0)])])
+    }
+
+    #[test]
+    fn test_scan_winners_passes_empty_meta_block() -> Result<()> {
+        let mut rec = recorder();
+        rec.transform(row(1))?;
+        let block = rec.transform(DataBlock::empty_with_meta(Box::new(())))?;
+        assert!(block.is_empty() && block.num_columns() == 0 && block.get_meta().is_some());
+        rec.transform(row(2))?;
+        let rows = rec.state.lock().take().unwrap();
+        assert_eq!(rows.count, 2);
+        assert_eq!(rows.prefixes, BTreeSet::from([1, 2]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_winners_discards_incomplete_evidence() -> Result<()> {
+        let mut rec = recorder();
+        rec.transform(row(1))?;
+        let input = DataBlock::new_from_columns(vec![UInt32Type::from_data(vec![42])]);
+        let output = rec.transform(input.clone())?;
+        assert_eq!(output.columns(), input.columns());
+        assert_eq!(output.num_rows(), 1);
+        rec.transform(row(2))?;
+        assert!(rec.state.lock().is_none());
+        Ok(())
     }
 }
