@@ -81,16 +81,13 @@ async fn prepare_limit(
     fetch_scan: Option<usize>,
     capture: &mut Option<WinningBlockKey>,
 ) -> Result<()> {
-    let bound = if fetch_scan.is_some() {
-        WinningBlockKey::MAX_ROWS
-    } else {
-        WinningBlockKey::MAX_SCAN_ROWS
-    };
-    let Some(n) = limit.limit.filter(|n| (1..=bound).contains(n)) else {
+    let Some(n) = limit.limit.filter(|&n| n > 0) else {
         return Ok(());
     };
     let settings = ctx.get_settings();
-    if limit.offset != 0
+    let max_blocks = settings.get_filtered_limit_replay_max_blocks()?;
+    if max_blocks == 0
+        || limit.offset != 0
         || matches!(ctx.get_query_kind(), QueryKind::Explain)
         || !settings.get_enable_prune_cache()?
         || !settings.get_enable_prune_pipeline()?
@@ -209,6 +206,7 @@ async fn prepare_limit(
         ),
         snapshot: snapshot.clone(),
         limit: n,
+        max_blocks,
     };
     let parts = if fetch_scan.is_some() {
         key.lookup()

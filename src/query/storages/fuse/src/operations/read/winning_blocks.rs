@@ -62,14 +62,15 @@ pub struct WinningBlockKey {
     pub key: String,
     pub snapshot: String,
     pub limit: usize,
+    /// Per-query policy, not part of cache identity. Recheck it on lookup.
+    #[serde(default)]
+    pub max_blocks: usize,
 }
 
 impl WinningBlockKey {
-    pub const MAX_ROWS: usize = 128;
-
     pub fn lookup(&self) -> Option<Partitions> {
         let entry = <(PartStatistics, Partitions)>::cache()?.get(&self.key)?;
-        Some(entry.1.clone())
+        (entry.1.len() <= self.max_blocks).then(|| entry.1.clone())
     }
 }
 
@@ -99,7 +100,11 @@ impl WinningBlockRecorder {
 
     pub(super) fn record_block(&self, prefix: u64, make_part: impl FnOnce() -> PartInfoPtr) {
         let mut evidence = self.evidence.lock();
-        if evidence.blocks.len() >= self.key.limit && !evidence.blocks.contains_key(&prefix) {
+        if evidence.invalid {
+            return;
+        }
+        if evidence.blocks.len() >= self.key.max_blocks && !evidence.blocks.contains_key(&prefix) {
+            evidence.blocks.clear();
             evidence.invalid = true;
             return;
         }
@@ -108,6 +113,9 @@ impl WinningBlockRecorder {
 
     pub(super) fn record_rows(&self, ids: &[u64]) {
         let mut evidence = self.evidence.lock();
+        if evidence.invalid {
+            return;
+        }
         if ids
             .iter()
             .any(|id| !evidence.blocks.contains_key(&split_row_id(*id).0))
