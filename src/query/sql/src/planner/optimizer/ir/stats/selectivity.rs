@@ -20,6 +20,7 @@ use databend_common_expression::Constant;
 use databend_common_expression::ConstantFolder;
 use databend_common_expression::Domain;
 use databend_common_expression::Expr;
+use databend_common_expression::ExprVisitor;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::StatEvaluator;
@@ -28,7 +29,10 @@ use databend_common_expression::stat_distribution::StatCardinality;
 use databend_common_expression::stat_distribution::StatCount;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::nullable::NullableDomain;
+use databend_common_expression::visit_expr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use jiff::Zoned;
+use jiff::tz::TimeZone;
 
 use super::constraint::ValueConstraint;
 use super::constraint::clear_for_empty_result;
@@ -159,8 +163,9 @@ impl SelectivityEstimator {
         // `FunctionContext::default()`. Query-time functions such as `now()` and
         // `today()` stay symbolic in the logical plan and would fold to the Unix
         // epoch here, turning `ts < now()` into a provably false predicate. Keep
-        // non-deterministic predicates unfolded; the visitor below treats their
-        // comparisons as unknown filters instead.
+        // non-deterministic predicates unfolded, so nothing derived from them
+        // can prove the filter empty; the visitor below estimates their
+        // comparisons against the planning-time clock instead.
         let (expr, output_domain) = if expr.is_deterministic(&BUILTIN_FUNCTIONS) {
             let input_domains = self.build_constraint_domains(&expr)?;
             ConstantFolder::fold_with_domain(
@@ -350,6 +355,36 @@ fn apply_unconstrained_filter(column_stat: &mut ColumnStat, selectivity: f64) {
     }
 }
 
+fn is_comparison(expr: &Expr<ColumnBinding>) -> bool {
+    matches!(
+        expr,
+        Expr::FunctionCall(call)
+            if ComparisonOp::try_from_func_name(&call.function.signature.name).is_some()
+    )
+}
+
+/// Zero-argument functions that are constant within one query execution.
+///
+/// They are registered as non-deterministic because their value changes
+/// between executions, but for cardinality estimation the planning-time clock
+/// is a good stand-in for the execution-time one.
+const QUERY_TIME_FUNCTIONS: &[&str] = &["now", "today", "yesterday", "tomorrow"];
+
+/// Function context used only to estimate comparisons against query-time
+/// functions.
+///
+/// Statistics derivation has no query context, so this reads the wall clock in
+/// UTC. The value may differ slightly from the one the query executes with (a
+/// cached plan, a session time zone shifting `today()` by a day), which is
+/// acceptable for an estimate and is the reason it must never feed constant
+/// folding or an emptiness proof.
+fn query_time_estimation_context() -> FunctionContext {
+    FunctionContext {
+        now: Zoned::now().with_time_zone(TimeZone::UTC),
+        ..Default::default()
+    }
+}
+
 #[derive(Clone)]
 struct SelectivityVisitor<'a> {
     cardinality: StatCardinality,
@@ -454,6 +489,94 @@ impl SelectivityVisitor<'_> {
     }
 
     fn compute_comparison(&mut self, op: ComparisonOp, func: &ExprCall) -> Result<Selectivity> {
+        if Expr::FunctionCall(func.clone()).is_deterministic(&BUILTIN_FUNCTIONS) {
+            return self.compute_deterministic_comparison(op, func);
+        }
+
+        // A bound such as `now()` or `subtract_minutes(now(), 30)` is constant
+        // within one execution. Estimate against the planning-time clock rather
+        // than falling back to the unknown-filter default: on a large table a
+        // flat 20% for a narrow time window can exceed every dimension table
+        // and flip the hash-join build side onto them.
+        let Some(func) = self.fold_query_time_functions(func) else {
+            return Ok(Selectivity::Unknown);
+        };
+        Ok(match self.compute_deterministic_comparison(op, &func) {
+            // The clock value is only an estimate of the execution-time one, so
+            // it may refine the selectivity but never prove the filter empty or
+            // always true.
+            Ok(Selectivity::Zero | Selectivity::All) => Selectivity::Unknown,
+            Ok(selectivity) => selectivity,
+            // Nor may it fail planning: an error raised for the substituted
+            // value (for example the constant checks of `x % 0 = <value>`) says
+            // nothing about the value the query will execute with. Log the
+            // error code only; the message can quote column statistics.
+            Err(err) => {
+                let code = err.code();
+                log::warn!(code; "Failed to estimate a comparison against a query-time function");
+                Selectivity::Unknown
+            }
+        })
+    }
+
+    /// Replaces query-time functions in the comparison arguments with their
+    /// value under the estimation context and folds the arguments.
+    ///
+    /// Returns `None` when the comparison is still non-deterministic afterwards
+    /// (for example `rand()`), in which case it stays an unknown filter.
+    fn fold_query_time_functions(&self, func: &ExprCall) -> Option<ExprCall> {
+        struct QueryTimeFolder<'a> {
+            func_ctx: &'a FunctionContext,
+        }
+
+        impl ExprVisitor<ColumnBinding> for QueryTimeFolder<'_> {
+            fn enter_function_call(
+                &mut self,
+                call: &ExprCall,
+            ) -> std::result::Result<Option<Expr<ColumnBinding>>, Self::Error> {
+                if call.args.is_empty()
+                    && QUERY_TIME_FUNCTIONS.contains(&call.function.signature.name.as_str())
+                {
+                    let (folded, _) = ConstantFolder::fold(
+                        &Expr::FunctionCall(call.clone()),
+                        self.func_ctx,
+                        &BUILTIN_FUNCTIONS,
+                    );
+                    return Ok(folded.is_constant().then_some(folded));
+                }
+                Self::visit_function_call(call, self)
+            }
+        }
+
+        let func_ctx = query_time_estimation_context();
+        let mut folder = QueryTimeFolder {
+            func_ctx: &func_ctx,
+        };
+        let args = func
+            .args
+            .iter()
+            .map(|arg| {
+                let Ok(replaced) = visit_expr(arg, &mut folder);
+                let arg = replaced.unwrap_or_else(|| arg.clone());
+                if !arg.is_deterministic(&BUILTIN_FUNCTIONS) {
+                    return None;
+                }
+                let (folded, _) = ConstantFolder::fold(&arg, &func_ctx, &BUILTIN_FUNCTIONS);
+                Some(folded)
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        Some(ExprCall {
+            args,
+            ..func.clone()
+        })
+    }
+
+    fn compute_deterministic_comparison(
+        &mut self,
+        op: ComparisonOp,
+        func: &ExprCall,
+    ) -> Result<Selectivity> {
         let left = &func.args[0];
         let right = &func.args[1];
         match (left, right) {
@@ -805,6 +928,19 @@ impl SelectivityVisitor<'_> {
                     Selectivity::Zero => Selectivity::All,
                     Selectivity::All => Selectivity::Zero,
                     Selectivity::StatisticsZero(_) => Selectivity::Unknown,
+                    // A comparison estimated to match every row negates to an
+                    // estimated zero. `NOT (ts < bound)` is `ts >= bound`, so
+                    // give it the same statistics-derived zero as the direct
+                    // form instead of zero rows with a zero bound, which would
+                    // make any input look safe to broadcast. Other operands
+                    // (`x IS NULL` is `not(is_not_null(x))`, `NOT LIKE`) keep
+                    // their plain complement.
+                    Selectivity::N(n) if n >= 1.0 && is_comparison(&func.args[0]) => {
+                        Selectivity::StatisticsZero(StaleRangeSelectivity {
+                            expected: SMALL_SELECTIVITY,
+                            bound: DEFAULT_SELECTIVITY,
+                        })
+                    }
                     Selectivity::N(n) => Selectivity::N(1.0 - n),
                     selectivity => selectivity,
                 };
@@ -1407,14 +1543,15 @@ mod tests {
         Ok(())
     }
 
-    // Statistics are derived without the query context, so `now()` would fold to
-    // the Unix epoch. A range predicate against it must be an unknown filter,
-    // not a statistics-derived zero, and it must never prove the filter empty.
+    // Statistics are derived without the query context. A range predicate
+    // against `now()` is estimated with the planning-time clock: it must not
+    // fold to the Unix epoch, must not collapse to the 20% unknown-filter
+    // default, and must never prove the filter empty.
     #[test]
-    fn test_query_time_function_comparison_is_unknown_filter() -> Result<()> {
+    fn test_query_time_function_comparison_uses_planning_clock() -> Result<()> {
         let column_index = Symbol::new(0);
         let mut column_stats = ColumnStatSet::new();
-        // Timestamps in 2025, well after the epoch.
+        // Timestamps in 2025: after the epoch and before any time this test runs.
         column_stats.insert(column_index, ColumnStat {
             min: Datum::Int(1_735_689_600_000_000),
             max: Datum::Int(1_767_225_600_000_000),
@@ -1422,23 +1559,20 @@ mod tests {
             null_count: StatCount::Exact(0),
             histogram: None,
         });
-
-        let before_now = timestamp_comparison_predicate(
-            column_index,
-            ComparisonOp::LT,
+        let now = || {
             ScalarExpr::FunctionCall(FunctionCall {
                 span: None,
                 func_name: "now".to_string(),
                 params: vec![],
                 arguments: vec![],
-            }),
-        );
+            })
+        };
+
+        // Every row is older than the current time.
+        let before_now = timestamp_comparison_predicate(column_index, ComparisonOp::LT, now());
         let mut estimator =
             SelectivityEstimator::new(column_stats.clone(), StatCardinality::estimate(100.0));
-        assert_eq!(
-            estimator.apply(std::slice::from_ref(&before_now))?,
-            100.0 * DEFAULT_SELECTIVITY
-        );
+        assert_eq!(estimator.apply(std::slice::from_ref(&before_now))?, 100.0);
         assert!(!estimator.is_proven_empty());
         assert!(!estimator.uses_stale_range_statistics());
 
@@ -1455,11 +1589,273 @@ mod tests {
                 DataType::Timestamp,
             ),
         );
-        let mut estimator = SelectivityEstimator::new(column_stats, StatCardinality::exact(100));
-        assert_eq!(
-            estimator.apply(&[after_start, before_now])?,
-            100.0 * DEFAULT_SELECTIVITY
-        );
+        let mut estimator =
+            SelectivityEstimator::new(column_stats.clone(), StatCardinality::exact(100));
+        assert_eq!(estimator.apply(&[after_start, before_now])?, 100.0);
+        assert!(!estimator.is_proven_empty());
+
+        // A window that starts after the newest row the statistics know about
+        // is a stale-range estimate: small, never zero, never proven empty, and
+        // still bounded conservatively for the broadcast guard.
+        let recent_window_start = ScalarExpr::FunctionCall(FunctionCall {
+            span: None,
+            func_name: "subtract_minutes".to_string(),
+            params: vec![],
+            arguments: vec![
+                now(),
+                ScalarExpr::ConstantExpr(ConstantExpr {
+                    span: None,
+                    value: Scalar::Number(NumberScalar::Int64(30)),
+                }),
+            ],
+        });
+        for bound in [now(), recent_window_start] {
+            let after_bound =
+                timestamp_comparison_predicate(column_index, ComparisonOp::GTE, bound);
+            let mut estimator = SelectivityEstimator::new(
+                column_stats.clone(),
+                StatCardinality::estimate(1_000_000.0),
+            );
+            let rows = estimator.apply(&[after_bound])?;
+            assert_eq!(rows, 1_000_000.0 * SMALL_SELECTIVITY);
+            assert!(!estimator.is_proven_empty());
+            assert!(estimator.uses_stale_range_statistics());
+            assert_eq!(
+                estimator.max_cardinality(rows, 1_000_000.0),
+                1_000_000.0 * DEFAULT_SELECTIVITY
+            );
+        }
+        Ok(())
+    }
+
+    // `NOT (ts < bound)` with every row below the bound negates an estimated
+    // "all rows" into an estimated zero. That is not a proof, and zero rows with
+    // a zero bound would pass the broadcast guard for any table size, so it must
+    // get the same statistics-derived zero as the direct form `ts >= bound`,
+    // for literal and query-time bounds alike.
+    #[test]
+    fn test_negated_comparison_matches_direct_form() -> Result<()> {
+        let column_index = Symbol::new(0);
+        let mut column_stats = ColumnStatSet::new();
+        // Timestamps in 2025.
+        column_stats.insert(column_index, ColumnStat {
+            min: Datum::Int(1_735_689_600_000_000),
+            max: Datum::Int(1_767_225_600_000_000),
+            ndv: StatEstimate::exact(100.0),
+            null_count: StatCount::Exact(0),
+            histogram: None,
+        });
+        let timestamp = |micros: i64| {
+            ScalarExpr::TypedConstantExpr(
+                ConstantExpr {
+                    span: None,
+                    value: Scalar::Timestamp(micros),
+                },
+                DataType::Timestamp,
+            )
+        };
+        let not = |argument: ScalarExpr| {
+            ScalarExpr::FunctionCall(FunctionCall {
+                span: None,
+                func_name: "not".to_string(),
+                params: vec![],
+                arguments: vec![argument],
+            })
+        };
+        let now = ScalarExpr::FunctionCall(FunctionCall {
+            span: None,
+            func_name: "now".to_string(),
+            params: vec![],
+            arguments: vec![],
+        });
+
+        // 2030-01-01 and now() are both after every row the statistics know.
+        for bound in [timestamp(1_893_456_000_000_000), now] {
+            let negated = not(timestamp_comparison_predicate(
+                column_index,
+                ComparisonOp::LT,
+                bound.clone(),
+            ));
+            let direct = timestamp_comparison_predicate(column_index, ComparisonOp::GTE, bound);
+            for predicate in [negated, direct] {
+                let mut estimator = SelectivityEstimator::new(
+                    column_stats.clone(),
+                    StatCardinality::estimate(1_000_000.0),
+                );
+                let rows = estimator.apply(&[predicate])?;
+                assert_eq!(rows, 1_000_000.0 * SMALL_SELECTIVITY);
+                assert_eq!(
+                    estimator.max_cardinality(rows, 1_000_000.0),
+                    1_000_000.0 * DEFAULT_SELECTIVITY
+                );
+                assert!(estimator.uses_stale_range_statistics());
+                assert!(!estimator.is_proven_empty());
+            }
+        }
+
+        // A bound inside the range still negates to the complement.
+        let inside = not(timestamp_comparison_predicate(
+            column_index,
+            ComparisonOp::LT,
+            timestamp(1_751_457_600_000_000),
+        ));
+        let mut estimator =
+            SelectivityEstimator::new(column_stats, StatCardinality::estimate(1_000_000.0));
+        let rows = estimator.apply(&[inside])?;
+        assert!(rows > 1_000_000.0 * SMALL_SELECTIVITY && rows < 1_000_000.0);
+        assert!(!estimator.uses_stale_range_statistics());
+        Ok(())
+    }
+
+    // `x IS NULL` is `not(is_not_null(x))` and `NOT LIKE` is `not(like(..))`.
+    // Only negated comparisons get the statistics-derived zero; these keep their
+    // plain complement, so a never-null column still estimates no NULL rows and
+    // the estimate has no jump between zero and a few NULLs.
+    #[test]
+    fn test_negated_non_comparison_keeps_complement() -> Result<()> {
+        let nullable_index = Symbol::new(0);
+        let string_index = Symbol::new(1);
+        let column = |name: &str, index: Symbol, data_type: DataType| {
+            ScalarExpr::BoundColumnRef(BoundColumnRef {
+                span: None,
+                column: ColumnBindingBuilder::new(
+                    name.to_string(),
+                    index,
+                    Box::new(data_type),
+                    Visibility::Visible,
+                )
+                .build(),
+            })
+        };
+        let function = |name: &str, arguments: Vec<ScalarExpr>| {
+            ScalarExpr::FunctionCall(FunctionCall {
+                span: None,
+                func_name: name.to_string(),
+                params: vec![],
+                arguments,
+            })
+        };
+        let is_null = || {
+            let nullable = DataType::Number(NumberDataType::Int64).wrap_nullable();
+            function("not", vec![function("is_not_null", vec![column(
+                "x",
+                nullable_index,
+                nullable,
+            )])])
+        };
+        let stats_with_nulls = |null_count: u64| {
+            ColumnStatSet::from_iter([(nullable_index, ColumnStat {
+                min: Datum::Int(0),
+                max: Datum::Int(99),
+                ndv: StatEstimate::exact(100.0),
+                null_count: StatCount::Exact(null_count),
+                histogram: None,
+            })])
+        };
+
+        for (null_count, expected_rows) in [(0, 0.0), (100, 100.0)] {
+            let mut estimator = SelectivityEstimator::new(
+                stats_with_nulls(null_count),
+                StatCardinality::estimate(1_000_000.0),
+            );
+            // The complement goes through `1.0 - n`, so compare with a tolerance.
+            assert!((estimator.apply(&[is_null()])? - expected_rows).abs() < 1e-6);
+            assert!(!estimator.uses_stale_range_statistics());
+            assert!(!estimator.is_proven_empty());
+        }
+
+        // `%a%` has an estimated LIKE selectivity of 1.
+        let not_like = function("not", vec![function("like", vec![
+            column("s", string_index, DataType::String),
+            ScalarExpr::ConstantExpr(ConstantExpr {
+                span: None,
+                value: Scalar::String("%a%".to_string()),
+            }),
+        ])]);
+        let mut estimator =
+            SelectivityEstimator::new(ColumnStatSet::new(), StatCardinality::estimate(1_000_000.0));
+        assert_eq!(estimator.apply(&[not_like])?, 0.0);
+        assert!(!estimator.uses_stale_range_statistics());
+        assert!(!estimator.is_proven_empty());
+
+        // An OR with a never-null `IS NULL` branch keeps the other branch's
+        // estimate instead of collapsing to the unknown filter.
+        let equals_five = function("eq", vec![
+            column("v", Symbol::new(2), DataType::Number(NumberDataType::Int64)),
+            ScalarExpr::ConstantExpr(ConstantExpr {
+                span: None,
+                value: Scalar::Number(NumberScalar::Int64(5)),
+            }),
+        ]);
+        let mut column_stats = stats_with_nulls(0);
+        column_stats.insert(Symbol::new(2), ColumnStat {
+            min: Datum::Int(0),
+            max: Datum::Int(999),
+            ndv: StatEstimate::exact(1000.0),
+            null_count: StatCount::Exact(0),
+            histogram: None,
+        });
+        let either = function("or_filters", vec![is_null(), equals_five]);
+        let mut estimator =
+            SelectivityEstimator::new(column_stats, StatCardinality::estimate(1_000_000.0));
+        assert!((estimator.apply(&[either])? - 1_000.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    // The planning-time clock only refines an estimate. A check that rejects the
+    // substituted constant must not fail planning, and must not prove anything.
+    #[test]
+    fn test_query_time_function_comparison_never_fails_planning() -> Result<()> {
+        let column_index = Symbol::new(0);
+        let column_stats = ColumnStatSet::from_iter([(column_index, ColumnStat {
+            min: Datum::Int(0),
+            max: Datum::Int(99),
+            ndv: StatEstimate::exact(100.0),
+            null_count: StatCount::Exact(0),
+            histogram: None,
+        })]);
+        let function = |name: &str, arguments: Vec<ScalarExpr>| {
+            ScalarExpr::FunctionCall(FunctionCall {
+                span: None,
+                func_name: name.to_string(),
+                params: vec![],
+                arguments,
+            })
+        };
+        let int64 = |value: i64| {
+            ScalarExpr::ConstantExpr(ConstantExpr {
+                span: None,
+                value: Scalar::Number(NumberScalar::Int64(value)),
+            })
+        };
+        let modulo_by_zero = || {
+            let column = ScalarExpr::BoundColumnRef(BoundColumnRef {
+                span: None,
+                column: ColumnBindingBuilder::new(
+                    "v".to_string(),
+                    column_index,
+                    Box::new(DataType::Number(NumberDataType::Int64)),
+                    Visibility::Visible,
+                )
+                .build(),
+            });
+            function("modulo", vec![column, int64(0)])
+        };
+
+        // The deterministic form is rejected by the modulo rule.
+        let deterministic = function("eq", vec![modulo_by_zero(), int64(5)]);
+        let mut estimator =
+            SelectivityEstimator::new(column_stats.clone(), StatCardinality::estimate(100.0));
+        assert!(estimator.apply(&[deterministic]).is_err());
+
+        // The same shape against a query-time value stays an unknown filter.
+        let query_time = function("eq", vec![
+            modulo_by_zero(),
+            function("to_unix_timestamp", vec![function("now", vec![])]),
+        ]);
+        let mut estimator =
+            SelectivityEstimator::new(column_stats, StatCardinality::estimate(100.0));
+        assert_eq!(estimator.apply(&[query_time])?, 100.0 * DEFAULT_SELECTIVITY);
         assert!(!estimator.is_proven_empty());
         Ok(())
     }

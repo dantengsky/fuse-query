@@ -1,0 +1,160 @@
+statement ok
+CREATE OR REPLACE TABLE t_negation AS
+  SELECT number AS id,
+         CAST(number AS INT NULL) AS never_null,
+         if(number % 100 = 0, NULL, number) AS some_null,
+         to_timestamp('2025-01-01 00:00:00') + number * 1000000 AS ts,
+         concat('a', to_string(number)) AS s
+  FROM numbers(10000);
+
+# `x IS NULL` binds to `not(is_not_null(x))`. On a column that has no NULLs the
+# estimate stays zero rows: only negated comparisons get the statistics-derived
+# zero below. This is the fuse counterpart of the same check in tpch_iceberg/prune.test.
+query I
+SELECT count(*) FROM t_negation WHERE never_null IS NULL;
+----
+0
+
+query T
+EXPLAIN SELECT id FROM t_negation WHERE never_null IS NULL;
+----
+TableScan
+├── table: default.default.t_negation
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 0
+├── read size: 0
+├── partitions total: 1
+├── partitions scanned: 0
+├── pruning stats: [segments: <range pruning: 1 to 0 cost: <slt:ignore>>]
+├── push downs: [filters: [NOT is_not_null(t_negation.never_null (#1))], limit: NONE]
+└── estimated rows: 0.00
+
+# A few NULLs are estimated from the null count, with no jump from the case above.
+query I
+SELECT count(*) FROM t_negation WHERE some_null IS NULL;
+----
+100
+
+query T
+EXPLAIN SELECT id FROM t_negation WHERE some_null IS NULL;
+----
+TableScan
+├── table: default.default.t_negation
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 10000
+├── read size: <slt:ignore>
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+├── push downs: [filters: [NOT is_not_null(t_negation.some_null (#2))], limit: NONE]
+└── estimated rows: 100.00
+
+# `NOT (ts < bound)` with every row below the bound is an estimated zero, not a
+# proof. It gets the same small non-zero estimate as the direct form `ts >= bound`.
+query I
+SELECT count(*) FROM t_negation WHERE NOT (ts < '2030-01-01');
+----
+0
+
+query T
+EXPLAIN SELECT id FROM t_negation WHERE NOT (ts < '2030-01-01');
+----
+TableScan
+├── table: default.default.t_negation
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 0
+├── read size: 0
+├── partitions total: 1
+├── partitions scanned: 0
+├── pruning stats: [segments: <range pruning: 1 to 0 cost: <slt:ignore>>]
+├── push downs: [filters: [is_true(NOT t_negation.ts (#3) < '2030-01-01 00:00:00.000000')], limit: NONE]
+└── estimated rows: 4.00
+
+query I
+SELECT count(*) FROM t_negation WHERE ts >= '2030-01-01';
+----
+0
+
+query T
+EXPLAIN SELECT id FROM t_negation WHERE ts >= '2030-01-01';
+----
+TableScan
+├── table: default.default.t_negation
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 0
+├── read size: 0
+├── partitions total: 1
+├── partitions scanned: 0
+├── pruning stats: [segments: <range pruning: 1 to 0 cost: <slt:ignore>>]
+├── push downs: [filters: [is_true(t_negation.ts (#3) >= '2030-01-01 00:00:00.000000')], limit: NONE]
+└── estimated rows: 4.00
+
+# The same holds when the bound is a query-time function.
+query I
+SELECT count(*) FROM t_negation WHERE NOT (ts < now());
+----
+0
+
+query T
+EXPLAIN SELECT id FROM t_negation WHERE NOT (ts < now());
+----
+TableScan
+├── table: default.default.t_negation
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 0
+├── read size: 0
+├── partitions total: 1
+├── partitions scanned: 0
+├── pruning stats: [segments: <range pruning: 1 to 0 cost: <slt:ignore>>]
+├── push downs: [filters: [is_true(NOT t_negation.ts (#3) < '<slt:ignore>')], limit: NONE]
+└── estimated rows: 4.00
+
+# An OR with a never-NULL `IS NULL` branch keeps the estimate of the other branch.
+query I
+SELECT count(*) FROM t_negation WHERE never_null IS NULL OR id = 5;
+----
+1
+
+query T
+EXPLAIN SELECT id FROM t_negation WHERE never_null IS NULL OR id = 5;
+----
+TableScan
+├── table: default.default.t_negation
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 10000
+├── read size: <slt:ignore>
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>, bloom pruning: 1 to 1 cost: <slt:ignore>>]
+├── push downs: [filters: [NOT is_not_null(t_negation.never_null (#1)) or t_negation.id (#0) = 5], limit: NONE]
+└── estimated rows: 1.00
+
+# `NOT LIKE` is not a comparison either and keeps its plain complement.
+query I
+SELECT count(*) FROM t_negation WHERE s NOT LIKE '%a%';
+----
+0
+
+query T
+EXPLAIN SELECT id FROM t_negation WHERE s NOT LIKE '%a%';
+----
+TableScan
+├── table: default.default.t_negation
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 10000
+├── read size: <slt:ignore>
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+├── push downs: [filters: [is_true(NOT like(t_negation.s (#4), '%a%'))], limit: NONE]
+└── estimated rows: 0.00
+
+statement ok
+DROP TABLE t_negation;

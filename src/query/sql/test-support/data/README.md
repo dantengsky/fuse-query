@@ -68,6 +68,10 @@ column_statistics:              # Inline column statistics (can be combined with
     ndv: 10                     # Number of distinct values
     null_count: 0               # Number of null values
 
+skip_physical: false            # Skip the physical plan golden (default: false). Set it for
+                                # queries using now()/today(): physical planning folds them
+                                # into the pushed-down filters, so the text is not stable.
+
 good_plan: |                    # Optional expected good plan
   ...
 ```
@@ -124,7 +128,7 @@ TEST_SUBDIR=tpcds cargo test --package databend-query --test it -- sql::planner:
 Each replay test case generates up to three result files in the corresponding subdirectory under `results/`:
 - `{test_name}_raw.txt` - The raw plan before optimization
 - `{test_name}_optimized.txt` - The optimized logical plan
-- `{test_name}_physical.txt` - The physical execution plan when the runner supports physical planning
+- `{test_name}_physical.txt` - The physical execution plan when the runner supports physical planning and the case does not set `skip_physical`
 
 ## Adding New Replay Tests
 

@@ -63,6 +63,11 @@ struct TestSpec {
     auto_statistics: bool,
     #[serde(default)]
     node_num: Option<u64>,
+    /// Skip the physical plan golden. Physical planning folds query-time
+    /// functions such as `now()` into the pushed-down filters, so the text of a
+    /// case that uses them changes on every run.
+    #[serde(default)]
+    skip_physical: bool,
     #[serde(default, rename = "good_plan")]
     _good_plan: Option<String>,
 }
@@ -108,6 +113,7 @@ pub struct TestCase {
     pub stem: String,
     pub subdir: Option<String>,
     pub node_num: Option<u64>,
+    pub skip_physical: bool,
     pub tables: HashMap<String, String>,
 }
 
@@ -217,6 +223,7 @@ impl TestSuite {
         let sql = spec.sql;
         let name = spec.name;
         let node_num = spec.node_num;
+        let skip_physical = spec.skip_physical;
 
         Ok(TestCase {
             name,
@@ -227,6 +234,7 @@ impl TestSuite {
             stem,
             subdir,
             node_num,
+            skip_physical,
             tables,
         })
     }
@@ -562,7 +570,11 @@ where
             .map_err(|e| ErrorCode::Internal(format!("Failed to write: {}", e)))
     })?;
 
-    let physical = runner.build_physical(&optimized_plan).await?;
+    let physical = if case.skip_physical {
+        None
+    } else {
+        runner.build_physical(&optimized_plan).await?
+    };
     if let Some(physical_text) = &physical {
         write_result(mint, &format!("{}_physical.txt", case.stem), |f| {
             writeln!(f, "{}", physical_text)

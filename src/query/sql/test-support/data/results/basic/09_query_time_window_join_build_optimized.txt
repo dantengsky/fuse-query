@@ -1,0 +1,27 @@
+EvalScalar
+├── scalars: [window_fact.row_key (#0) AS (#0), window_fact.join_key (#1) AS (#1), window_fact.measure (#2) AS (#2), event_time (#7) AS (#9), hidden (#8) AS (#10), large_lookup.category (#6) AS (#11)]
+└── Limit
+    ├── limit: [100]
+    ├── offset: [0]
+    └── Exchange(Merge)
+        └── Limit
+            ├── limit: [100]
+            ├── offset: [0]
+            └── Join(Inner)
+                ├── build keys: [window_fact.join_key (#1)]
+                ├── probe keys: [large_lookup.join_key (#5)]
+                ├── other filters: []
+                ├── Exchange(Broadcast)
+                │   └── EvalScalar
+                │       ├── scalars: [window_fact.row_key (#0) AS (#0), window_fact.join_key (#1) AS (#1), window_fact.measure (#2) AS (#2), window_fact.event_time (#3) AS (#7), window_fact.hidden (#4) AS (#8)]
+                │       └── Scan
+                │           ├── table: default.window_fact (#0)
+                │           ├── filters: [gte(window_fact.event_time (#3), subtract_minutes(now(), 90)), lte(window_fact.event_time (#3), subtract_minutes(now(), 60)), eq(window_fact.hidden (#4), false), noteq(window_fact.measure (#2), 0)]
+                │           ├── order by: []
+                │           └── limit: NONE
+                └── Scan
+                    ├── table: default.large_lookup (#1)
+                    ├── filters: [noteq(large_lookup.category (#6), 'X1')]
+                    ├── order by: []
+                    └── limit: NONE
+

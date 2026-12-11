@@ -1,0 +1,66 @@
+name: "09_query_time_window_join_build"
+description: "A now()-relative time window on a huge fact table must be estimated from the range statistics, not as 20% of the table, so the filtered fact stays the hash-join build side instead of the much larger lookup table"
+
+sql: |
+  SELECT f.row_key, f.join_key, f.measure
+  FROM (
+      SELECT row_key, join_key, measure
+      FROM window_fact
+      WHERE event_time >= subtract_minutes(now(), 90)
+        AND event_time <= subtract_minutes(now(), 60)
+        AND hidden = FALSE
+        AND measure <> 0
+  ) AS f
+  LEFT OUTER JOIN (
+      SELECT join_key, category FROM large_lookup
+  ) AS l ON f.join_key = l.join_key
+  WHERE l.category <> 'X1'
+  LIMIT 100;
+
+node_num: 3
+
+# The pushed-down filters of the physical plan embed the folded now() value.
+skip_physical: true
+
+# 20% of the fact table (the unknown-filter fallback) is far larger than the
+# lookup table, while the stale-range estimate is far smaller.
+# The Broadcast of the filtered fact in the golden comes from that stale-range
+# estimate (num_rows / 2500), which stays below max_broadcast_join_build_rows; it
+# is the existing behaviour for literal windows, not a property of this case.
+table_statistics:
+  window_fact:
+    num_rows: 100000000000
+  large_lookup:
+    num_rows: 500000000
+
+# event_time statistics end in 2023, so every now()-relative window lies beyond
+# the known maximum regardless of when the test runs.
+column_statistics:
+  window_fact.row_key:
+    min: 1
+    max: 100000000000
+    ndv: 100000000000
+    null_count: 0
+  window_fact.join_key:
+    min: 1
+    max: 500000000
+    ndv: 500000000
+    null_count: 0
+  window_fact.event_time:
+    min: 1500000000000000
+    max: 1700000000000000
+    ndv: 50000000000
+    null_count: 0
+  large_lookup.join_key:
+    min: 1
+    max: 500000000
+    ndv: 500000000
+    null_count: 0
+  large_lookup.category:
+    min: ""
+    max: "zzzz"
+    null_count: 0
+
+tables:
+  window_fact: basic/09_window_fact.sql
+  large_lookup: basic/09_large_lookup.sql

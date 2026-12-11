@@ -21,8 +21,9 @@ SELECT count(*) FROM t_query_time WHERE ts < to_date(subtract_days(now(), 2));
 ----
 1000
 
-# The comparison against a query-time function is an unknown filter (default
-# selectivity), not a statistics-derived zero.
+# The comparison against a query-time function is estimated with the planning-time
+# clock: every row is older than now(), so the estimate is the whole table, not a
+# statistics-derived zero and not the 20% unknown-filter default.
 query T
 EXPLAIN SELECT * FROM t_query_time WHERE ts < now();
 ----
@@ -36,7 +37,7 @@ TableScan
 ├── partitions scanned: 1
 ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
 ├── push downs: [filters: [is_true(t_query_time.ts (#1) < '<slt:ignore>')], limit: NONE]
-└── estimated rows: 200.00
+└── estimated rows: 1000.00
 
 query T
 EXPLAIN SELECT count(*) FROM t_query_time WHERE ts >= '2025-01-01' AND ts < now();
@@ -60,7 +61,39 @@ AggregateFinal
         ├── partitions scanned: 1
         ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
         ├── push downs: [filters: [t_query_time.ts (#1) >= '2025-01-01 00:00:00.000000' and t_query_time.ts (#1) < '<slt:ignore>'], limit: NONE]
-        └── estimated rows: 200.00
+        └── estimated rows: 1000.00
+
+# A window that starts after the newest row known to the statistics is a small
+# non-zero estimate. It must stay an estimate: the scan is still planned and
+# COUNT(*) is computed, not folded to a constant.
+query I
+SELECT count(*) FROM t_query_time WHERE ts >= subtract_minutes(now(), 30);
+----
+0
+
+query T
+EXPLAIN SELECT count(*) FROM t_query_time WHERE ts >= subtract_minutes(now(), 30);
+----
+AggregateFinal
+├── output columns: [COUNT(*) (#2)]
+├── group by: []
+├── aggregate functions: [count()]
+├── estimated rows: 1.00
+└── AggregatePartial
+    ├── group by: []
+    ├── aggregate functions: [count()]
+    ├── estimated rows: 1.00
+    └── TableScan
+        ├── table: default.default.t_query_time
+        ├── scan id: 0
+        ├── output columns: []
+        ├── read rows: 0
+        ├── read size: 0
+        ├── partitions total: 1
+        ├── partitions scanned: 0
+        ├── pruning stats: [segments: <range pruning: 1 to 0 cost: <slt:ignore>>]
+        ├── push downs: [filters: [is_true(t_query_time.ts (#1) >= '<slt:ignore>')], limit: NONE]
+        └── estimated rows: 0.40
 
 statement ok
 DROP TABLE t_query_time;
