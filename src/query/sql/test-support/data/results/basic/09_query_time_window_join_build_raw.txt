@@ -1,0 +1,28 @@
+Limit
+├── limit: [100]
+├── offset: [0]
+└── EvalScalar
+    ├── scalars: [window_fact.row_key (#0) AS (#0), window_fact.join_key (#1) AS (#1), window_fact.measure (#2) AS (#2)]
+    └── Filter
+        ├── filters: [noteq(large_lookup.category (#6), 'X1')]
+        └── Join(Left)
+            ├── build keys: [large_lookup.join_key (#5)]
+            ├── probe keys: [window_fact.join_key (#1)]
+            ├── other filters: []
+            ├── EvalScalar
+            │   ├── scalars: [large_lookup.join_key (#5) AS (#5), large_lookup.category (#6) AS (#6)]
+            │   └── Scan
+            │       ├── table: default.large_lookup (#1)
+            │       ├── filters: []
+            │       ├── order by: []
+            │       └── limit: NONE
+            └── EvalScalar
+                ├── scalars: [window_fact.row_key (#0) AS (#0), window_fact.join_key (#1) AS (#1), window_fact.measure (#2) AS (#2)]
+                └── Filter
+                    ├── filters: [gte(window_fact.event_time (#3), subtract_minutes(now(), 90)), lte(window_fact.event_time (#3), subtract_minutes(now(), 60)), eq(window_fact.hidden (#4), false), noteq(window_fact.measure (#2), 0)]
+                    └── Scan
+                        ├── table: default.window_fact (#0)
+                        ├── filters: []
+                        ├── order by: []
+                        └── limit: NONE
+
