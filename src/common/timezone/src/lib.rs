@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::RwLock;
@@ -287,6 +288,52 @@ fn get_or_init_lut(tz: &TimeZone) -> Arc<TimeZoneLut> {
     lut
 }
 
+thread_local! {
+    // The last LUT this thread used. Datetime functions resolve the LUT once
+    // per row; going through TZ_LUTS each time takes its read lock and clones
+    // and drops the Arc, four atomic writes to cache lines every thread shares.
+    // Under parallel evaluation those writes serialize the threads: `to_date(ts)`
+    // on 16 threads cost ~1.3us per row against ~0.11us on one.
+    static LAST_LUT: RefCell<Option<(TimeZone, Arc<TimeZoneLut>)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static LUT_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with the LUT for `tz`, touching no state shared between threads
+/// when this thread last used the same timezone.
+///
+/// The cache is keyed by `TimeZone` equality, which compares the zone kind and,
+/// for tzdb zones, the name and the TZif checksum, so a cached LUT is never
+/// used for a different zone or for other data under the same name.
+///
+/// `f` runs while `LAST_LUT` is borrowed on the cache-hit path, so it must be a
+/// pure lookup that never calls `with_lut` again. Keep this function private.
+/// A panic in `f` leaves no borrow behind: the shared borrow guard is dropped
+/// during unwinding, and the miss path holds no borrow while `f` runs.
+fn with_lut<R>(tz: &TimeZone, f: impl FnOnce(&TimeZoneLut) -> R) -> R {
+    LAST_LUT.with(|last| {
+        {
+            let cached = last.borrow();
+            if let Some((key, lut)) = cached.as_ref()
+                && key == tz
+            {
+                return f(lut);
+            }
+        }
+        #[cfg(test)]
+        LUT_MISSES.with(|misses| misses.set(misses.get() + 1));
+        // No borrow is held here: `get_or_init_lut` may block on TZ_LUTS or
+        // build a LUT, and `f` may panic.
+        let lut = get_or_init_lut(tz);
+        let result = f(&lut);
+        *last.borrow_mut() = Some((tz.clone(), lut));
+        result
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct DateTimeComponents {
     pub year: i32,
@@ -328,9 +375,10 @@ impl DateTimeComponents {
 pub fn fast_components_from_timestamp(micros: i64, tz: &TimeZone) -> Option<DateTimeComponents> {
     let seconds = micros.div_euclid(1_000_000);
     let micros = micros.rem_euclid(1_000_000) as u32;
-    let lut = get_or_init_lut(tz);
-    let entry = lut.lookup(seconds)?;
-    Some(entry.build_components(seconds, micros))
+    with_lut(tz, |lut| {
+        lut.lookup(seconds)
+            .map(|entry| entry.build_components(seconds, micros))
+    })
 }
 
 /// Convert a local calendar time into UTC microseconds using the cached LUT.
@@ -352,9 +400,10 @@ pub fn fast_utc_from_local(
         return None;
     }
     let local_seconds = (hour as i64) * 3600 + (minute as i64) * 60 + (second as i64);
-    let lut = get_or_init_lut(tz);
-    let entry = lut.entry_for_local_date(year, month, day)?;
-    let utc_seconds = entry.local_elapsed_seconds(local_seconds)?;
+    let utc_seconds = with_lut(tz, |lut| {
+        lut.entry_for_local_date(year, month, day)
+            .and_then(|entry| entry.local_elapsed_seconds(local_seconds))
+    })?;
     let total = (utc_seconds as i128) * (MICROS_PER_SEC as i128) + micro as i128;
     if total > i64::MAX as i128 || total < i64::MIN as i128 {
         return None;
@@ -423,5 +472,334 @@ fn weeks_in_year(year: i32) -> u32 {
         Weekday::Thursday => 53,
         Weekday::Wednesday if is_leap_year(year) => 53,
         _ => 52,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::AssertUnwindSafe;
+
+    use jiff::Timestamp;
+    use jiff::civil::DateTime;
+    use jiff::tz::AmbiguousOffset;
+    use jiff::tz::Offset;
+
+    use super::*;
+
+    type Fields = (i32, u8, u8, u8, u8, u8, u32, i32, Weekday, u8, u16, i64);
+
+    fn fields(c: &DateTimeComponents) -> Fields {
+        (
+            c.year,
+            c.month,
+            c.day,
+            c.hour,
+            c.minute,
+            c.second,
+            c.micro,
+            c.offset_seconds,
+            c.weekday,
+            c.days_in_month,
+            c.day_of_year,
+            c.unix_seconds,
+        )
+    }
+
+    /// The components of `micros` in `tz`, computed by jiff without the LUT.
+    fn jiff_fields(micros: i64, tz: &TimeZone) -> Fields {
+        let zoned = Timestamp::from_microsecond(micros)
+            .unwrap()
+            .to_zoned(tz.clone());
+        (
+            zoned.year() as i32,
+            zoned.month() as u8,
+            zoned.day() as u8,
+            zoned.hour() as u8,
+            zoned.minute() as u8,
+            zoned.second() as u8,
+            (zoned.subsec_nanosecond() / 1000) as u32,
+            zoned.offset().seconds(),
+            zoned.weekday(),
+            zoned.days_in_month() as u8,
+            zoned.day_of_year() as u16,
+            zoned.timestamp().as_second(),
+        )
+    }
+
+    /// The UTC microseconds `fast_utc_from_local` must return for the local
+    /// time `dt` in `tz`, computed by jiff without the LUT.
+    ///
+    /// For a fold inside a day (Paris 2024-10-27 02:30) the LUT returns the
+    /// earlier instant, which is also what jiff's `compatible` gives. This pins
+    /// that behaviour, although the doc comment of `fast_utc_from_local` says
+    /// "later"; the doc's "later" only holds for a fold at local midnight.
+    fn jiff_utc_from_local(dt: DateTime, tz: &TimeZone) -> Option<i64> {
+        let ambiguous = tz.to_ambiguous_timestamp(dt);
+        match ambiguous.offset() {
+            AmbiguousOffset::Unambiguous { .. } => {
+                Some(ambiguous.unambiguous().unwrap().as_microsecond())
+            }
+            AmbiguousOffset::Gap { .. } => None,
+            AmbiguousOffset::Fold { .. } => Some(ambiguous.earlier().unwrap().as_microsecond()),
+        }
+    }
+
+    fn utc_from_local(dt: DateTime, tz: &TimeZone) -> Option<i64> {
+        fast_utc_from_local(
+            tz,
+            dt.year() as i32,
+            dt.month() as u8,
+            dt.day() as u8,
+            dt.hour() as u8,
+            dt.minute() as u8,
+            dt.second() as u8,
+            (dt.subsec_nanosecond() / 1000) as u32,
+        )
+    }
+
+    fn misses() -> usize {
+        LUT_MISSES.with(|misses| misses.get())
+    }
+
+    fn named(name: &str) -> TimeZone {
+        // Session time zones are built the same way (`TimeZone::get` on the
+        // `timezone` setting); fixed zones come from `TimeZone::fixed`.
+        TimeZone::get(name).unwrap()
+    }
+
+    /// UTC, a DST zone, a 45-minute zone without DST, a 30-minute DST zone
+    /// and a fixed offset: every pair differs in offset at every instant below.
+    fn zones() -> Vec<TimeZone> {
+        vec![
+            TimeZone::UTC,
+            named("Europe/Paris"),
+            named("Asia/Kathmandu"),
+            named("America/St_Johns"),
+            TimeZone::fixed(Offset::from_seconds(-(9 * 3600 + 30 * 60)).unwrap()),
+        ]
+    }
+
+    /// Three-day windows starting at 00:00 UTC that contain a DST change:
+    /// St_Johns 2024-03-10, Paris 2024-03-31, Paris 2024-10-27, St_Johns 2024-11-03.
+    const WINDOWS: [i64; 4] = [1_709_942_400, 1_711_756_800, 1_729_900_800, 1_730_505_600];
+    const WINDOW_SECONDS: i64 = 3 * SECONDS_PER_DAY;
+    /// 3 minutes 7 seconds, so the samples land on varying wall-clock times.
+    const STEP_SECONDS: i64 = 187;
+    const THREADS: usize = 4;
+
+    /// Instants in every window. Thread `t` uses zone `(t + i / 3) % len` for
+    /// sample `i`: three calls per zone, so both cache hits and switches occur.
+    fn samples(t: usize, zones: &[TimeZone]) -> impl Iterator<Item = (i64, &TimeZone)> {
+        WINDOWS.into_iter().flat_map(move |start| {
+            (0..WINDOW_SECONDS / STEP_SECONDS).map(move |i| {
+                let tz = &zones[(t + i as usize / 3) % zones.len()];
+                (start + i * STEP_SECONDS, tz)
+            })
+        })
+    }
+
+    // The per-thread LUT cache must follow the time zone of every call: threads
+    // alternating between zones get each zone's local time as jiff computes it.
+    #[test]
+    fn test_components_follow_timezone_switches() {
+        let zones = zones();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let zones = &zones;
+                s.spawn(move || {
+                    for (seconds, tz) in samples(t, zones) {
+                        let micros = seconds * MICROS_PER_SEC + 123_456;
+                        let got = fast_components_from_timestamp(micros, tz).map(|c| fields(&c));
+                        assert_eq!(got, Some(jiff_fields(micros, tz)), "{tz:?} at {micros}");
+                    }
+                    assert!(misses() > 0);
+                });
+            }
+        });
+    }
+
+    // Local times in the same windows, read back under the same zone switching:
+    // unambiguous times round-trip, gap times are `None`, and folds give the
+    // instant described at `jiff_utc_from_local`.
+    #[test]
+    fn test_utc_from_local_follows_timezone_switches() {
+        let zones = zones();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let zones = &zones;
+                s.spawn(move || {
+                    let (mut gaps, mut folds) = (0, 0);
+                    for (seconds, tz) in samples(t, zones) {
+                        let micros = seconds * MICROS_PER_SEC + 654_321;
+                        // The UTC wall-clock time of the sample, read as a local time in `tz`.
+                        let local = Timestamp::from_microsecond(micros)
+                            .unwrap()
+                            .to_zoned(TimeZone::UTC)
+                            .datetime();
+                        let got = utc_from_local(local, tz);
+                        let ambiguous = tz.to_ambiguous_timestamp(local).offset();
+                        match ambiguous {
+                            AmbiguousOffset::Unambiguous { .. } => {
+                                let utc = got.unwrap_or_else(|| panic!("{tz:?} {local}"));
+                                let c = fast_components_from_timestamp(utc, tz).unwrap();
+                                let back = date(c.year as i16, c.month as i8, c.day as i8).at(
+                                    c.hour as i8,
+                                    c.minute as i8,
+                                    c.second as i8,
+                                    c.micro as i32 * 1000,
+                                );
+                                assert_eq!(back, local, "{tz:?} {local}");
+                            }
+                            AmbiguousOffset::Gap { .. } => gaps += 1,
+                            AmbiguousOffset::Fold { .. } => folds += 1,
+                        }
+                        assert_eq!(got, jiff_utc_from_local(local, tz), "{tz:?} {local}");
+                    }
+                    assert!(gaps > 0 && folds > 0, "gaps {gaps}, folds {folds}");
+                });
+            }
+        });
+    }
+
+    // A fold at local midnight (Havana 2024-11-03 00:00-01:00) resolves to the
+    // later instant, because each LUT day is anchored to the later midnight.
+    #[test]
+    fn test_utc_from_local_fold_at_midnight() {
+        let havana = named("America/Havana");
+        for minute in [0, 30, 59] {
+            let local = date(2024, 11, 3).at(0, minute, 0, 0);
+            let ambiguous = havana.to_ambiguous_timestamp(local);
+            assert!(ambiguous.is_ambiguous(), "{local}");
+            let want = ambiguous.later().unwrap().as_microsecond();
+            assert_eq!(utc_from_local(local, &havana), Some(want), "{local}");
+        }
+    }
+
+    // A thread that has a cached LUT still gets `None` outside 1900-2299.
+    #[test]
+    fn test_out_of_range_with_cached_lut() {
+        let utc = |y, m, d| {
+            date(y, m, d)
+                .at(12, 0, 0, 0)
+                .to_zoned(TimeZone::UTC)
+                .unwrap()
+                .timestamp()
+                .as_microsecond()
+        };
+        for tz in zones() {
+            let first = utc(1900, 1, 2);
+            let last = utc(2299, 12, 30);
+            for micros in [first, last] {
+                let got = fast_components_from_timestamp(micros, &tz).map(|c| fields(&c));
+                assert_eq!(got, Some(jiff_fields(micros, &tz)), "{tz:?} at {micros}");
+            }
+            for (y, m, d) in [(1900, 1, 1), (2299, 12, 31)] {
+                let local = date(y, m, d).at(12, 0, 0, 0);
+                let want = jiff_utc_from_local(local, &tz);
+                assert!(want.is_some());
+                assert_eq!(utc_from_local(local, &tz), want, "{tz:?} {local}");
+            }
+
+            let cached = misses();
+            for micros in [utc(1899, 12, 30), utc(2300, 1, 2), i64::MIN, i64::MAX] {
+                assert!(fast_components_from_timestamp(micros, &tz).is_none());
+            }
+            for (y, m, d) in [(1899, 12, 31), (2300, 1, 1), (1, 1, 1), (9999, 12, 31)] {
+                let local = date(y, m, d).at(12, 0, 0, 0);
+                assert_eq!(utc_from_local(local, &tz), None, "{tz:?} {local}");
+            }
+            assert_eq!(
+                misses(),
+                cached,
+                "out-of-range calls must use the cached LUT"
+            );
+        }
+    }
+
+    // Switching zones on one thread at the same instant gives each zone its own result.
+    #[test]
+    fn test_cached_lut_not_used_for_other_zone() {
+        let zones = [
+            named("Asia/Shanghai"),
+            named("Europe/Paris"),
+            named("Asia/Kathmandu"),
+            TimeZone::UTC,
+            named("Asia/Shanghai"),
+        ];
+        // 2024-06-01 12:00:00.5 UTC
+        let micros = 1_717_243_200 * MICROS_PER_SEC + 500_000;
+        let local = date(2024, 6, 1).at(12, 0, 0, 0);
+        let mut previous: Option<(Fields, i64)> = None;
+        for tz in &zones {
+            let before = misses();
+            let components = fields(&fast_components_from_timestamp(micros, tz).unwrap());
+            let utc = utc_from_local(local, tz).unwrap();
+            assert_eq!(
+                misses(),
+                before + 1,
+                "{tz:?}: a new zone must miss the cache"
+            );
+            assert_eq!(components, jiff_fields(micros, tz), "{tz:?}");
+            assert_eq!(Some(utc), jiff_utc_from_local(local, tz), "{tz:?}");
+            if let Some((prev_components, prev_utc)) = previous {
+                assert_ne!(components, prev_components, "{tz:?}");
+                assert_ne!(utc, prev_utc, "{tz:?}");
+            }
+            previous = Some((components, utc));
+        }
+    }
+
+    // Separately obtained values of the same zone share the cached LUT.
+    #[test]
+    fn test_equal_zones_share_cached_lut() {
+        let a = named("Asia/Shanghai");
+        let b = named("Asia/Shanghai");
+        assert_eq!(a, b);
+        let micros = 1_717_243_200 * MICROS_PER_SEC + 1;
+        let local = date(2024, 6, 1).at(23, 59, 59, 999_999_000);
+
+        let from_a = fields(&fast_components_from_timestamp(micros, &a).unwrap());
+        let utc_a = utc_from_local(local, &a);
+        let cached = misses();
+        let from_b = fields(&fast_components_from_timestamp(micros, &b).unwrap());
+        let utc_b = utc_from_local(local, &b);
+        assert_eq!(misses(), cached, "an equal zone must hit the cache");
+        assert_eq!(from_a, from_b);
+        assert_eq!(from_b, jiff_fields(micros, &b));
+        assert_eq!(utc_a, utc_b);
+        assert_eq!(utc_b, jiff_utc_from_local(local, &b));
+    }
+
+    // A panic inside the lookup must leave the cache usable on the same thread.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // this crate does not depend on common-base
+    fn test_panic_in_lookup_leaves_cache_usable() {
+        let paris = named("Europe/Paris");
+        let micros = 1_717_243_200 * MICROS_PER_SEC;
+        let want = fields(&fast_components_from_timestamp(micros, &paris).unwrap());
+
+        // Cache hit: `f` panics while the shared borrow is held.
+        let cached = misses();
+        let hit = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            with_lut(&paris, |_| panic!("lookup panics on a cache hit"))
+        }));
+        assert!(hit.is_err());
+        assert_eq!(misses(), cached);
+        assert!(LAST_LUT.with(|last| last.try_borrow_mut().is_ok()));
+        let got = fields(&fast_components_from_timestamp(micros, &paris).unwrap());
+        assert_eq!(got, want);
+        assert_eq!(misses(), cached, "the cached LUT survives the panic");
+
+        // Cache miss: `f` panics before the new zone is stored.
+        let utc = TimeZone::UTC;
+        let miss = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            with_lut(&utc, |_| panic!("lookup panics on a cache miss"))
+        }));
+        assert!(miss.is_err());
+        assert!(LAST_LUT.with(|last| last.try_borrow_mut().is_ok()));
+        let got = fields(&fast_components_from_timestamp(micros, &utc).unwrap());
+        assert_eq!(got, jiff_fields(micros, &utc));
+        let got = fields(&fast_components_from_timestamp(micros, &paris).unwrap());
+        assert_eq!(got, want);
     }
 }
