@@ -26,6 +26,7 @@ use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_expression::Expr;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::type_check::check_cast;
 use databend_common_expression::type_check::common_super_type;
@@ -89,6 +90,7 @@ type JoinConditionsResult = (
     Vec<Option<(RemoteExpr<String>, usize, usize, Symbol, bool)>>,
     Vec<((usize, bool), usize)>,
     Vec<Option<IndexType>>,
+    Vec<RemoteExpr>,
 );
 
 type JoinNonEquiConditionsResult = (
@@ -180,6 +182,53 @@ fn simplify_integer_string_join_keys<'a>(
         return Ok((left, right));
     }
     Ok((left, right))
+}
+
+/// The integer type of a probe column that can still receive a runtime filter although the join
+/// compares it as a decimal.
+///
+/// An integer column joined with a string (or a decimal) is hashed as `Decimal(p, s)`, so the
+/// probe key becomes `CAST(col AS Decimal(p, s))`. A runtime filter is applied to a bare scan
+/// column and cannot use that key. When the decimal keeps every digit of the integer type, the
+/// cast is injective: a build value equals a probe value only if it is exactly that integer. The
+/// filter can then be built from the build key converted back to the integer type and applied
+/// to the bare column, see [`runtime_filter_build_key_for_integer_probe`].
+fn runtime_filter_integer_probe_type(
+    probe_expr: &Expr<String>,
+    common_type: &DataType,
+) -> Option<DataType> {
+    let Expr::ColumnRef(column) = probe_expr else {
+        return None;
+    };
+    let DataType::Number(integer_type) = column.data_type.remove_nullable() else {
+        return None;
+    };
+    let integer_size = integer_type.get_decimal_properties()?;
+    let DataType::Decimal(decimal_size) = common_type.remove_nullable() else {
+        return None;
+    };
+    (decimal_size.leading_digits() >= integer_size.leading_digits())
+        .then_some(DataType::Number(integer_type))
+}
+
+/// Convert a decimal build key back to the integer type of the probe column for use as a
+/// runtime filter key.
+///
+/// The conversion only has to keep every build value that can match a probe row. Such a value
+/// is an exact integer in range, which converts to itself. A value with a fractional part
+/// converts to a neighbouring integer and merely lets a few extra probe rows through, and a
+/// value outside the integer range becomes NULL, which runtime filters ignore.
+fn runtime_filter_build_key_for_integer_probe(
+    build_key: &Expr,
+    integer_type: &DataType,
+) -> Result<Expr> {
+    check_cast(
+        build_key.span(),
+        true,
+        build_key.clone(),
+        integer_type,
+        &BUILTIN_FUNCTIONS,
+    )
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -975,6 +1024,7 @@ impl PhysicalPlanBuilder {
         let mut left_join_conditions_rt = Vec::new();
         let mut probe_to_build_index = Vec::new();
         let mut build_table_indexes = Vec::new();
+        let mut runtime_filter_build_keys = Vec::new();
 
         let cast_rules = &BUILTIN_FUNCTIONS.get_auto_cast_rules("eq");
         for condition in join.equi_conditions.iter() {
@@ -1044,10 +1094,25 @@ impl PhysicalPlanBuilder {
                 &BUILTIN_FUNCTIONS,
             )?;
 
-            // Process runtime filter expressions
+            // Process runtime filter expressions. The filter normally shares the join key type.
+            // An integer probe column compared as a decimal keeps its own type instead, and the
+            // filter is built from the build key converted back to that type.
+            let runtime_filter_integer_type = left_expr_for_runtime_filter
+                .as_ref()
+                .and_then(|(expr, ..)| runtime_filter_integer_probe_type(expr, &common_ty));
+            let runtime_filter_build_key = match &runtime_filter_integer_type {
+                Some(integer_type) => {
+                    runtime_filter_build_key_for_integer_probe(&right_expr, integer_type)?
+                }
+                None => right_expr.clone(),
+            };
             let left_expr_for_runtime_filter = left_expr_for_runtime_filter
                 .map(|(expr, scan_id, table_index, column_idx)| {
-                    check_cast(expr.span(), false, expr, &common_ty, &BUILTIN_FUNCTIONS).map(
+                    let probe_type = match &runtime_filter_integer_type {
+                        Some(_) => expr.data_type().clone(),
+                        None => common_ty.clone(),
+                    };
+                    check_cast(expr.span(), false, expr, &probe_type, &BUILTIN_FUNCTIONS).map(
                         |casted_expr| {
                             (
                                 casted_expr,
@@ -1066,6 +1131,11 @@ impl PhysicalPlanBuilder {
                 ConstantFolder::fold(&left_expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
             let (right_expr, _) =
                 ConstantFolder::fold(&right_expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
+            let (runtime_filter_build_key, _) = ConstantFolder::fold(
+                &runtime_filter_build_key,
+                &self.func_ctx,
+                &BUILTIN_FUNCTIONS,
+            );
 
             let left_expr_for_runtime_filter = left_expr_for_runtime_filter.map(
                 |(expr, scan_id, table_index, column_idx, is_null_equal)| {
@@ -1095,6 +1165,7 @@ impl PhysicalPlanBuilder {
                 },
             ));
             build_table_indexes.push(build_table_index);
+            runtime_filter_build_keys.push(runtime_filter_build_key.as_remote_expr());
         }
 
         Ok((
@@ -1104,6 +1175,7 @@ impl PhysicalPlanBuilder {
             left_join_conditions_rt,
             probe_to_build_index,
             build_table_indexes,
+            runtime_filter_build_keys,
         ))
     }
 
@@ -1611,6 +1683,7 @@ impl PhysicalPlanBuilder {
             left_join_conditions_rt,
             mut probe_to_build_index,
             build_table_indexes,
+            runtime_filter_build_keys,
         ) = self.process_equi_conditions(
             join,
             s_expr.probe_side_child(),
@@ -1663,7 +1736,7 @@ impl PhysicalPlanBuilder {
             &merged_schema,
         )?;
 
-        let mut runtime_filter_right_conditions = right_join_conditions.clone();
+        let mut runtime_filter_right_conditions = runtime_filter_build_keys;
         runtime_filter_right_conditions.extend(spatial_right_join_conditions);
         let mut runtime_filter_left_conditions_rt = left_join_conditions_rt.clone();
         runtime_filter_left_conditions_rt.extend(spatial_left_join_conditions_rt);
@@ -1730,7 +1803,14 @@ impl PhysicalPlanBuilder {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::Evaluator;
+    use databend_common_expression::FromData;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::ScalarRef;
+    use databend_common_expression::types::DecimalSize;
     use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::StringType;
+    use databend_common_expression::types::number::NumberScalar;
     use databend_common_sql::ColumnBindingBuilder;
     use databend_common_sql::Visibility;
     use databend_common_sql::plans::BoundColumnRef;
@@ -1838,6 +1918,132 @@ mod tests {
 
         assert_eq!(simplified_left, &left);
         assert_eq!(simplified_right, &right);
+        Ok(())
+    }
+
+    fn probe_column(data_type: DataType) -> Expr<String> {
+        Expr::ColumnRef(databend_common_expression::ColumnRef {
+            span: None,
+            id: "k".to_string(),
+            data_type,
+            display_name: "k".to_string(),
+        })
+    }
+
+    fn decimal_type(precision: u8, scale: u8) -> DataType {
+        DataType::Decimal(DecimalSize::new_unchecked(precision, scale))
+    }
+
+    #[test]
+    fn integer_probe_column_keeps_runtime_filter_under_lossless_decimal_key() {
+        // String = Int64 is compared as Decimal(38, 5), which keeps all 19 integer digits.
+        for probe_type in [int64_type(), int64_type().wrap_nullable()] {
+            assert_eq!(
+                runtime_filter_integer_probe_type(
+                    &probe_column(probe_type),
+                    &decimal_type(38, 5).wrap_nullable(),
+                ),
+                Some(int64_type())
+            );
+        }
+        assert_eq!(
+            runtime_filter_integer_probe_type(
+                &probe_column(DataType::Number(NumberDataType::UInt64)),
+                &decimal_type(38, 5),
+            ),
+            Some(DataType::Number(NumberDataType::UInt64))
+        );
+    }
+
+    #[test]
+    fn runtime_filter_integer_probe_type_rejects_other_keys() {
+        // Too few integer digits: distinct integers could collapse or overflow.
+        assert_eq!(
+            runtime_filter_integer_probe_type(&probe_column(int64_type()), &decimal_type(20, 5)),
+            None
+        );
+        // The join key is not a decimal, so the regular path applies.
+        assert_eq!(
+            runtime_filter_integer_probe_type(&probe_column(int64_type()), &int64_type()),
+            None
+        );
+        // Only integer columns qualify.
+        for probe_type in [
+            DataType::Number(NumberDataType::Float64),
+            DataType::String,
+            decimal_type(10, 2),
+        ] {
+            assert_eq!(
+                runtime_filter_integer_probe_type(&probe_column(probe_type), &decimal_type(38, 5)),
+                None
+            );
+        }
+        // Only a bare column qualifies, not an expression over it.
+        let expression = check_cast(
+            None,
+            false,
+            probe_column(DataType::Number(NumberDataType::Int32)),
+            &int64_type(),
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert_eq!(
+            runtime_filter_integer_probe_type(&expression, &decimal_type(38, 5)),
+            None
+        );
+    }
+
+    /// Every build value that equals an integer must convert to exactly that integer, and
+    /// values that cannot match any probe row must not fail the conversion.
+    #[test]
+    fn runtime_filter_build_key_keeps_every_matching_integer() -> Result<()> {
+        let values = [
+            Some("7"),
+            Some("7.00000"),
+            Some("-3"),
+            Some("9223372036854775807"),
+            Some("2.4"),
+            Some("9223372036854775808"),
+            Some("123456789012345678901234567890"),
+            None,
+        ];
+        let block = DataBlock::new_from_columns(vec![StringType::from_opt_data(values.to_vec())]);
+        let string_key = Expr::ColumnRef(databend_common_expression::ColumnRef {
+            span: None,
+            id: 0usize,
+            data_type: DataType::String.wrap_nullable(),
+            display_name: "text_key".to_string(),
+        });
+        let join_key = check_cast(
+            None,
+            false,
+            string_key,
+            &decimal_type(38, 5).wrap_nullable(),
+            &BUILTIN_FUNCTIONS,
+        )?;
+
+        let filter_key = runtime_filter_build_key_for_integer_probe(&join_key, &int64_type())?;
+        assert_eq!(filter_key.data_type(), &int64_type().wrap_nullable());
+
+        let func_ctx = FunctionContext::default();
+        let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
+        let column = evaluator
+            .run(&filter_key)?
+            .convert_to_full_column(filter_key.data_type(), block.num_rows());
+        let actual: Vec<Option<i64>> = column
+            .iter()
+            .map(|scalar| match scalar {
+                ScalarRef::Null => None,
+                ScalarRef::Number(NumberScalar::Int64(value)) => Some(value),
+                other => panic!("unexpected runtime filter key value {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(actual[..4], [Some(7), Some(7), Some(-3), Some(i64::MAX)]);
+        // A fractional value matches no integer; any neighbouring integer is acceptable.
+        assert!(matches!(actual[4], Some(2) | Some(3)));
+        // Out-of-range and NULL build values match no probe row and are dropped.
+        assert_eq!(actual[5..], [None, None, None]);
         Ok(())
     }
 }
