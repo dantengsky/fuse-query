@@ -259,6 +259,8 @@ CommitSink
                     ├── probe keys: [CAST(t1.a (#1) AS Decimal(38, 5) NULL)]
                     ├── keys is null equal: [false]
                     ├── filters: []
+                    ├── build join filters(distributed):
+                    │   └── filter id:0, build key:TRY_CAST(CAST(t2.a (#0) AS Decimal(38, 5) NULL) AS Int32 NULL), probe targets:[t1.a (#1)@scan1], filter type:bloom,inlist,min_max
                     ├── estimated rows: 0.00
                     ├── Exchange(Build)
                     │   ├── output columns: [stage._$1 (#0)]
@@ -286,6 +288,7 @@ CommitSink
                             ├── partitions scanned: 1
                             ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
                             ├── push downs: [filters: [], limit: NONE]
+                            ├── apply join filters: [#0]
                             └── estimated rows: 2.00
 
 query II

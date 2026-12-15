@@ -1,0 +1,142 @@
+statement ok
+create or replace table rf_key_int (id Int64, v Int64);
+
+statement ok
+create or replace table rf_key_str (text_key String null);
+
+statement ok
+create or replace table rf_key_dec (text_key Decimal(10, 2));
+
+statement ok
+insert into rf_key_int select number, number from numbers(100);
+
+statement ok
+insert into rf_key_str values ('7'), ('7.00000'), ('13.5');
+
+statement ok
+insert into rf_key_dec values (7), (13.5);
+
+statement ok
+set disable_join_reorder = 1;
+
+# An integer column joined with a string is compared as Decimal(38, 5). The probe key is a cast,
+# but the cast keeps every integer digit, so the runtime filter is built from the build key
+# converted back to Int64 and applied to the bare integer column.
+query T
+explain select p.id from rf_key_int p join rf_key_str b on p.id = b.text_key;
+----
+HashJoin
+├── output columns: [p.id (#0)]
+├── join type: INNER
+├── build keys: [CAST(b.text_key (#2) AS Decimal(38, 5) NULL)]
+├── probe keys: [CAST(p.id (#0) AS Decimal(38, 5) NULL)]
+├── keys is null equal: [false]
+├── filters: []
+├── build join filters:
+│   └── filter id:0, build key:TRY_CAST(CAST(b.text_key (#2) AS Decimal(38, 5) NULL) AS Int64 NULL), probe targets:[p.id (#0)@scan0], filter type:bloom,inlist,min_max
+├── estimated rows: 3.00
+├── TableScan(Build)
+│   ├── table: default.default.rf_key_str
+│   ├── scan id: 1
+│   ├── output columns: [text_key (#2)]
+│   ├── read rows: 3
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 3.00
+└── TableScan(Probe)
+    ├── table: default.default.rf_key_int
+    ├── scan id: 0
+    ├── output columns: [id (#0)]
+    ├── read rows: 100
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 100.00
+
+# The same holds for an integer column joined with a decimal column.
+query T
+explain select p.id from rf_key_int p join rf_key_dec b on p.id = b.text_key;
+----
+HashJoin
+├── output columns: [p.id (#0)]
+├── join type: INNER
+├── build keys: [CAST(b.text_key (#2) AS Decimal(21, 2) NULL)]
+├── probe keys: [CAST(p.id (#0) AS Decimal(21, 2) NULL)]
+├── keys is null equal: [false]
+├── filters: []
+├── build join filters:
+│   └── filter id:0, build key:TRY_CAST(CAST(b.text_key (#2) AS Decimal(21, 2) NULL) AS Int64 NULL), probe targets:[p.id (#0)@scan0], filter type:bloom,inlist,min_max
+├── estimated rows: 2.00
+├── TableScan(Build)
+│   ├── table: default.default.rf_key_dec
+│   ├── scan id: 1
+│   ├── output columns: [text_key (#2)]
+│   ├── read rows: 2
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 2.00
+└── TableScan(Probe)
+    ├── table: default.default.rf_key_int
+    ├── scan id: 0
+    ├── output columns: [id (#0)]
+    ├── read rows: 100
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 100.00
+
+# A string probe column cannot take the filter: its cast to decimal is not injective.
+query T
+explain select p.id from rf_key_str b join rf_key_int p on p.id = b.text_key;
+----
+HashJoin
+├── output columns: [p.id (#1)]
+├── join type: INNER
+├── build keys: [CAST(p.id (#1) AS Decimal(38, 5) NULL)]
+├── probe keys: [CAST(b.text_key (#0) AS Decimal(38, 5) NULL)]
+├── keys is null equal: [false]
+├── filters: []
+├── estimated rows: 3.00
+├── TableScan(Build)
+│   ├── table: default.default.rf_key_int
+│   ├── scan id: 1
+│   ├── output columns: [id (#1)]
+│   ├── read rows: 100
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 100.00
+└── TableScan(Probe)
+    ├── table: default.default.rf_key_str
+    ├── scan id: 0
+    ├── output columns: [text_key (#0)]
+    ├── read rows: 3
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+    ├── push downs: [filters: [], limit: NONE]
+    └── estimated rows: 3.00
+
+statement ok
+drop table rf_key_int;
+
+statement ok
+drop table rf_key_str;
+
+statement ok
+drop table rf_key_dec;

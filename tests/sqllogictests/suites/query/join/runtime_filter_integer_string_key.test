@@ -1,0 +1,103 @@
+# An integer column joined with a string column is compared as Decimal(38, 5). The runtime
+# filter must still reach the integer scan, and it must not drop any matching row: strings that
+# are exact integers match, while fractional, out-of-range and NULL strings match nothing.
+statement ok
+create or replace table rf_int_probe (id Int64, v Int64);
+
+statement ok
+create or replace table rf_uint_probe (id UInt64 null, v Int64);
+
+statement ok
+create or replace table rf_str_build (text_key String null);
+
+statement ok
+insert into rf_int_probe select number - 10, number from numbers(10000);
+
+statement ok
+insert into rf_int_probe values (9223372036854775807, -1);
+
+statement ok
+insert into rf_uint_probe select number, number from numbers(10000);
+
+statement ok
+insert into rf_uint_probe values (NULL, -1), (18446744073709551615, -2);
+
+statement ok
+insert into rf_str_build values
+('7'), ('7.00000'), ('42'), ('-3'), ('13.5'), ('13.4'), ('9223372036854775807'),
+('9223372036854775808'), ('18446744073709551615'),
+('123456789012345678901234567890'), (NULL);
+
+statement ok
+set disable_join_reorder = 1;
+
+statement ok
+set inlist_runtime_filter_threshold = 1000;
+
+statement ok
+set min_max_runtime_filter_threshold = 1000;
+
+statement ok
+set bloom_runtime_filter_threshold = 1000;
+
+statement ok
+set join_runtime_filter_selectivity_threshold = 101;
+
+statement ok
+set enable_join_runtime_filter = 0;
+
+query IT
+select p.id, b.text_key from rf_int_probe p join rf_str_build b on p.id = b.text_key order by p.id, b.text_key;
+----
+-3 -3
+7 7
+7 7.00000
+42 42
+9223372036854775807 9223372036854775807
+
+query IT
+select p.id, b.text_key from rf_uint_probe p join rf_str_build b on p.id = b.text_key order by p.id, b.text_key;
+----
+7 7
+7 7.00000
+42 42
+18446744073709551615 18446744073709551615
+
+statement ok
+set enable_join_runtime_filter = 1;
+
+query IT
+select p.id, b.text_key from rf_int_probe p join rf_str_build b on p.id = b.text_key order by p.id, b.text_key;
+----
+-3 -3
+7 7
+7 7.00000
+42 42
+9223372036854775807 9223372036854775807
+
+query IT
+select p.id, b.text_key from rf_uint_probe p join rf_str_build b on p.id = b.text_key order by p.id, b.text_key;
+----
+7 7
+7 7.00000
+42 42
+18446744073709551615 18446744073709551615
+
+# The string side may also be the probe side; no filter is derived for it and results agree.
+query IT
+select p.id, b.text_key from rf_str_build b join rf_int_probe p on p.id = b.text_key order by p.id, b.text_key;
+----
+-3 -3
+7 7
+7 7.00000
+42 42
+9223372036854775807 9223372036854775807
+
+statement ok
+drop table rf_int_probe;
+
+statement ok
+drop table rf_uint_probe;
+
+statement ok
+drop table rf_str_build;
