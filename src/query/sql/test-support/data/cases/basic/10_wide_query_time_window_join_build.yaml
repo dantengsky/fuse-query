@@ -1,0 +1,83 @@
+name: "10_wide_query_time_window_join_build"
+description: "A now()-relative window that matches every row must not be estimated as a non-filter: with the same equality on both join inputs, the input that also carries the window stays the smaller one and is the hash-join build side, instead of the unfiltered input being broadcast"
+
+sql: |
+  SELECT r.* FROM (
+      SELECT a.entry_id AS a_entry, b.entry_id AS b_entry, a.amount AS a_amount, b.amount AS b_amount
+      FROM ledger_a AS a
+      LEFT OUTER JOIN ledger_b AS b ON a.group_id = b.group_id AND a.ref_id = b.ref_id
+      WHERE a.group_id = 7
+        AND a.biz_date >= '2025-01-01'
+        AND a.biz_date < subtract_days(now(), 3)
+        AND (b.ref_id IS NULL OR a.amount <> b.amount OR a.fee <> b.fee)
+      UNION
+      SELECT a.entry_id AS a_entry, b.entry_id AS b_entry, a.amount AS a_amount, b.amount AS b_amount
+      FROM ledger_b AS b
+      LEFT OUTER JOIN ledger_a AS a ON a.group_id = b.group_id AND a.ref_id = b.ref_id
+      WHERE b.group_id = 7
+        AND b.biz_date >= '2025-01-01'
+        AND b.amount > 0
+        AND b.biz_date < subtract_days(now(), 3)
+        AND (a.entry_id IS NULL OR a.amount <> b.amount OR a.fee <> b.fee)
+  ) AS r
+  LIMIT 100;
+
+node_num: 3
+
+# The pushed-down filters of the physical plan embed the folded now() value.
+skip_physical: true
+
+# Both ledgers keep a third of their rows after `group_id = 7`, and a
+# conjunction keeps its smallest conjunct. If the `biz_date < now() - 3 days`
+# window (which matches every row) were estimated at 100%, the filtered ledger_b
+# of the second UNION branch (1900000 / 3) would look larger than the ledger_a
+# it joins, which only has the equality (1800000 / 3), and that larger ledger_a
+# would be broadcast as the build side.
+table_statistics:
+  ledger_a:
+    num_rows: 1800000
+  ledger_b:
+    num_rows: 1900000
+
+# biz_date statistics end on day 20700 (2026-09-04), before any time the test
+# runs, so the now()-relative window always matches every row.
+column_statistics:
+  ledger_a.group_id:
+    min: 5
+    max: 7
+    ndv: 3
+    null_count: 0
+  ledger_b.group_id:
+    min: 5
+    max: 7
+    ndv: 3
+    null_count: 0
+  ledger_a.ref_id:
+    min: "A"
+    max: "z"
+    ndv: 1700000
+    null_count: 0
+  ledger_b.ref_id:
+    min: "A"
+    max: "z"
+    ndv: 1800000
+    null_count: 0
+  ledger_a.biz_date:
+    min: 19400
+    max: 20700
+    ndv: 1300
+    null_count: 0
+  ledger_b.biz_date:
+    min: 19400
+    max: 20700
+    ndv: 1300
+    null_count: 0
+  ledger_b.amount:
+    min: 0.0
+    max: 250000.5
+    ndv: 200000
+    null_count: 0
+
+tables:
+  ledger_a: basic/10_ledger_a.sql
+  ledger_b: basic/10_ledger_b.sql

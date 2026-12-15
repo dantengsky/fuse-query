@@ -22,8 +22,9 @@ SELECT count(*) FROM t_query_time WHERE ts < to_date(subtract_days(now(), 2));
 1000
 
 # The comparison against a query-time function is estimated with the planning-time
-# clock: every row is older than now(), so the estimate is the whole table, not a
-# statistics-derived zero and not the 20% unknown-filter default.
+# clock, which may only lower an estimate below the 20% unknown-filter default.
+# Every row is older than now(), so the estimate stays at that default: it is not
+# a statistics-derived zero, and not the whole table either.
 query T
 EXPLAIN SELECT * FROM t_query_time WHERE ts < now();
 ----
@@ -37,7 +38,7 @@ TableScan
 ├── partitions scanned: 1
 ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
 ├── push downs: [filters: [is_true(t_query_time.ts (#1) < '<slt:ignore>')], limit: NONE]
-└── estimated rows: 1000.00
+└── estimated rows: 200.00
 
 query T
 EXPLAIN SELECT count(*) FROM t_query_time WHERE ts >= '2025-01-01' AND ts < now();
@@ -61,7 +62,7 @@ AggregateFinal
         ├── partitions scanned: 1
         ├── pruning stats: [segments: <range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
         ├── push downs: [filters: [t_query_time.ts (#1) >= '2025-01-01 00:00:00.000000' and t_query_time.ts (#1) < '<slt:ignore>'], limit: NONE]
-        └── estimated rows: 1000.00
+        └── estimated rows: 200.00
 
 # A window that starts after the newest row known to the statistics is a small
 # non-zero estimate. It must stay an estimate: the scan is still planned and

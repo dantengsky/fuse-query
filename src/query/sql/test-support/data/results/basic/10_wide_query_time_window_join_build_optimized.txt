@@ -1,0 +1,68 @@
+TopN
+├── sort keys: [a_entry (#24) ASC NULLS LAST, b_entry (#25) ASC NULLS LAST, a_amount (#26) ASC NULLS LAST, b_amount (#27) ASC NULLS LAST]
+├── limit: [100]
+├── offset: [0]
+└── Exchange(Merge)
+    └── TopN
+        ├── sort keys: [a_entry (#24) ASC NULLS LAST, b_entry (#25) ASC NULLS LAST, a_amount (#26) ASC NULLS LAST, b_amount (#27) ASC NULLS LAST]
+        ├── limit: [100]
+        ├── offset: [0]
+        └── Aggregate(Final)
+            ├── group items: [a_entry (#24) AS (#24), b_entry (#25) AS (#25), a_amount (#26) AS (#26), b_amount (#27) AS (#27)]
+            ├── aggregate functions: []
+            └── Aggregate(Partial)
+                ├── group items: [a_entry (#24) AS (#24), b_entry (#25) AS (#25), a_amount (#26) AS (#26), b_amount (#27) AS (#27)]
+                ├── aggregate functions: []
+                └── Exchange(Hash)
+                    ├── Exchange(Hash): keys: [a_entry (#24)]
+                    └── UnionAll
+                        ├── output: [a_entry (#24), b_entry (#25), a_amount (#26), b_amount (#27)]
+                        ├── left: [ledger_a.entry_id (#2), ledger_b.entry_id (#8), ledger_a.amount (#4), ledger_b.amount (#10)]
+                        ├── right: [ledger_a.entry_id (#20), ledger_b.entry_id (#14), ledger_a.amount (#22), ledger_b.amount (#16)]
+                        ├── cte_scan_names: []
+                        ├── logical_recursive_cte_id: None
+                        ├── EvalScalar
+                        │   ├── scalars: [ledger_a.entry_id (#2) AS (#2), ledger_a.amount (#4) AS (#4), ledger_b.entry_id (#8) AS (#8), ledger_b.amount (#10) AS (#10), ledger_a.group_id (#0) AS (#28), ledger_a.biz_date (#3) AS (#29), ledger_b.ref_id (#7) AS (#30), ledger_a.fee (#5) AS (#31), ledger_b.fee (#11) AS (#32)]
+                        │   └── Filter
+                        │       ├── filters: [or_filters(not(is_not_null(ledger_b.ref_id (#7))), noteq(ledger_a.amount (#4), ledger_b.amount (#10)), noteq(ledger_a.fee (#5), ledger_b.fee (#11)))]
+                        │       └── Join(Right)
+                        │           ├── build keys: [ledger_a.group_id (#0), ledger_a.ref_id (#1)]
+                        │           ├── probe keys: [ledger_b.group_id (#6), ledger_b.ref_id (#7)]
+                        │           ├── other filters: []
+                        │           ├── Exchange(Hash)
+                        │           │   ├── Exchange(Hash): keys: [ledger_a.group_id (#0), ledger_a.ref_id (#1)]
+                        │           │   └── Scan
+                        │           │       ├── table: default.ledger_a (#0)
+                        │           │       ├── filters: [eq(ledger_a.group_id (#0), 7), gte(ledger_a.biz_date (#3), '2025-01-01'), lt(ledger_a.biz_date (#3), subtract_days(now(), 3))]
+                        │           │       ├── order by: []
+                        │           │       └── limit: NONE
+                        │           └── Exchange(Hash)
+                        │               ├── Exchange(Hash): keys: [ledger_b.group_id (#6), ledger_b.ref_id (#7)]
+                        │               └── Scan
+                        │                   ├── table: default.ledger_b (#1)
+                        │                   ├── filters: [eq(ledger_b.group_id (#6), 7)]
+                        │                   ├── order by: []
+                        │                   └── limit: NONE
+                        └── EvalScalar
+                            ├── scalars: [ledger_b.entry_id (#14) AS (#14), ledger_b.amount (#16) AS (#16), ledger_a.entry_id (#20) AS (#20), ledger_a.amount (#22) AS (#22), ledger_b.group_id (#12) AS (#33), ledger_b.biz_date (#15) AS (#34), ledger_a.fee (#23) AS (#35), ledger_b.fee (#17) AS (#36)]
+                            └── Filter
+                                ├── filters: [or_filters(not(is_not_null(ledger_a.entry_id (#20))), noteq(ledger_a.amount (#22), ledger_b.amount (#16)), noteq(ledger_a.fee (#23), ledger_b.fee (#17)))]
+                                └── Join(Right)
+                                    ├── build keys: [ledger_b.group_id (#12), ledger_b.ref_id (#13)]
+                                    ├── probe keys: [ledger_a.group_id (#18), ledger_a.ref_id (#19)]
+                                    ├── other filters: []
+                                    ├── Exchange(Hash)
+                                    │   ├── Exchange(Hash): keys: [ledger_b.group_id (#12), ledger_b.ref_id (#13)]
+                                    │   └── Scan
+                                    │       ├── table: default.ledger_b (#2)
+                                    │       ├── filters: [eq(ledger_b.group_id (#12), 7), gt(ledger_b.amount (#16), 0), gte(ledger_b.biz_date (#15), '2025-01-01'), lt(ledger_b.biz_date (#15), subtract_days(now(), 3))]
+                                    │       ├── order by: []
+                                    │       └── limit: NONE
+                                    └── Exchange(Hash)
+                                        ├── Exchange(Hash): keys: [ledger_a.group_id (#18), ledger_a.ref_id (#19)]
+                                        └── Scan
+                                            ├── table: default.ledger_a (#3)
+                                            ├── filters: [eq(ledger_a.group_id (#18), 7)]
+                                            ├── order by: []
+                                            └── limit: NONE
+
