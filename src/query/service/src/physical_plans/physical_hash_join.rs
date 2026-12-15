@@ -91,6 +91,7 @@ type JoinConditionsResult = (
     Vec<((usize, bool), usize)>,
     Vec<Option<IndexType>>,
     Vec<RemoteExpr>,
+    Vec<bool>,
 );
 
 type JoinNonEquiConditionsResult = (
@@ -1025,6 +1026,7 @@ impl PhysicalPlanBuilder {
         let mut probe_to_build_index = Vec::new();
         let mut build_table_indexes = Vec::new();
         let mut runtime_filter_build_keys = Vec::new();
+        let mut runtime_filter_cast_back_keys = Vec::new();
 
         let cast_rules = &BUILTIN_FUNCTIONS.get_auto_cast_rules("eq");
         for condition in join.equi_conditions.iter() {
@@ -1166,6 +1168,7 @@ impl PhysicalPlanBuilder {
             ));
             build_table_indexes.push(build_table_index);
             runtime_filter_build_keys.push(runtime_filter_build_key.as_remote_expr());
+            runtime_filter_cast_back_keys.push(runtime_filter_integer_type.is_some());
         }
 
         Ok((
@@ -1176,6 +1179,7 @@ impl PhysicalPlanBuilder {
             probe_to_build_index,
             build_table_indexes,
             runtime_filter_build_keys,
+            runtime_filter_cast_back_keys,
         ))
     }
 
@@ -1684,6 +1688,7 @@ impl PhysicalPlanBuilder {
             mut probe_to_build_index,
             build_table_indexes,
             runtime_filter_build_keys,
+            mut runtime_filter_cast_back_keys,
         ) = self.process_equi_conditions(
             join,
             s_expr.probe_side_child(),
@@ -1744,6 +1749,7 @@ impl PhysicalPlanBuilder {
         runtime_filter_build_table_indexes.extend(spatial_build_table_indexes);
         let mut runtime_filter_spatial_modes = vec![None; right_join_conditions.len()];
         runtime_filter_spatial_modes.extend(spatial_modes.into_iter().map(Some));
+        runtime_filter_cast_back_keys.resize(runtime_filter_spatial_modes.len(), false);
 
         // Step 11: Build runtime filter
         let runtime_filter = build_runtime_filter(
@@ -1755,6 +1761,7 @@ impl PhysicalPlanBuilder {
             runtime_filter_left_conditions_rt,
             runtime_filter_build_table_indexes,
             runtime_filter_spatial_modes,
+            runtime_filter_cast_back_keys,
         )
         .await?;
 

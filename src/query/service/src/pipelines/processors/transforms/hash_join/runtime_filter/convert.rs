@@ -386,6 +386,7 @@ mod tests {
             enable_inlist_runtime_filter: true,
             enable_min_max_runtime_filter: true,
             spatial_mode: None,
+            build_rows_limit: None,
         };
 
         let mut packets = HashMap::new();
@@ -442,6 +443,7 @@ mod tests {
             enable_inlist_runtime_filter: true,
             enable_min_max_runtime_filter: true,
             spatial_mode: Some(SpatialRuntimeFilterMode::Intersects),
+            build_rows_limit: None,
         };
 
         let mut builder = RTreeBuilder::<f64>::new(1);

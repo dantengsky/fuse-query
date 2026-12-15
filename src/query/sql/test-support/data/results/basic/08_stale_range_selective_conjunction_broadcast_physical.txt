@@ -22,6 +22,8 @@ Limit
                 ├── probe keys: [CAST(d.id (#11) AS Decimal(38, 5) NULL)]
                 ├── keys is null equal: [false]
                 ├── filters: [o.created_at (#4) > d.modified_at (#15)]
+                ├── build join filters:
+                │   └── filter id:0, build key:TRY_CAST(CAST(o.dim_key (#7) AS Decimal(38, 5) NULL) AS Int64 NULL), probe targets:[d.id (#11)@scan1], filter type:bloom,min_max
                 ├── estimated rows: 3.00
                 ├── Exchange(Build)
                 │   ├── output columns: [recent_event_source.key_b (#0), recent_event_source.key_a (#1), recent_event_source.created_at (#4), recent_event_source.channel (#5), dim_key (#7), tier_hint (#8), mode_hint (#9)]
@@ -49,5 +51,6 @@ Limit
                     ├── partitions total: 0
                     ├── partitions scanned: 0
                     ├── push downs: [filters: [], limit: NONE]
+                    ├── apply join filters: [#0]
                     └── estimated rows: 120000000.00
 

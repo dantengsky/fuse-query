@@ -60,6 +60,13 @@ struct SingleFilterBuilder {
     spatial_srid: Option<i32>,
     spatial_srid_mixed: bool,
     spatial_threshold: usize,
+
+    /// Build rows after which the filter is abandoned, see `RuntimeFilterDesc::build_rows_limit`.
+    build_rows_limit: Option<usize>,
+    /// Set once the build side exceeded `build_rows_limit`. An abandoned builder holds no
+    /// partial state and never collects again, so its packet carries no filter at all and the
+    /// merged filter of the join is dropped rather than built from a subset of the build rows.
+    abandoned: bool,
 }
 
 impl SingleFilterBuilder {
@@ -108,7 +115,34 @@ impl SingleFilterBuilder {
             spatial_srid: None,
             spatial_srid_mixed: false,
             spatial_threshold,
+            // Only the value filters honour the limit; a spatial filter has no such state.
+            build_rows_limit: desc
+                .build_rows_limit
+                .filter(|_| desc.spatial_mode.is_none())
+                .map(|limit| limit.min(usize::MAX as u64) as usize),
+            abandoned: false,
         })
+    }
+
+    /// Whether the filter is still being built after `total_rows` build rows were observed.
+    ///
+    /// Abandons the filter when the build side grew past the limit, dropping everything
+    /// collected so far.
+    fn is_collecting(&mut self, total_rows: usize) -> bool {
+        if self.abandoned {
+            return false;
+        }
+        if self
+            .build_rows_limit
+            .is_some_and(|limit| total_rows > limit)
+        {
+            self.abandoned = true;
+            self.min_max_domain = None;
+            self.inlist_builder = None;
+            self.bloom_hashes = None;
+            return false;
+        }
+        true
     }
 
     fn add_column(&mut self, column: &Column, total_rows: usize) -> Result<()> {
@@ -339,6 +373,10 @@ impl RuntimeFilterLocalBuilder {
             .fetch_add(block.num_rows(), Ordering::Relaxed);
 
         for (builder, desc) in self.builders.iter_mut().zip(self.runtime_filters.iter()) {
+            // Skip the key evaluation as well: it is the expensive part of a limited filter.
+            if !builder.is_collecting(previous_build_rows + block.num_rows()) {
+                continue;
+            }
             let column = evaluator
                 .run(&desc.build_key)?
                 .convert_to_full_column(desc.build_key.data_type(), block.num_rows());
@@ -441,6 +479,7 @@ mod tests {
             enable_inlist_runtime_filter: true,
             enable_min_max_runtime_filter: false,
             spatial_mode: None,
+            build_rows_limit: None,
         };
 
         let mut builder = SingleFilterBuilder::new(&desc, 10, 0, 0, 0, 10)?;
@@ -471,6 +510,7 @@ mod tests {
             enable_inlist_runtime_filter: false,
             enable_min_max_runtime_filter: false,
             spatial_mode: None,
+            build_rows_limit: None,
         };
 
         // The runtime decision uses a strict comparison: build_rows * 100 < table_rows * 10.
@@ -501,6 +541,7 @@ mod tests {
             enable_inlist_runtime_filter: false,
             enable_min_max_runtime_filter: false,
             spatial_mode: None,
+            build_rows_limit: None,
         };
         let mut builder = SingleFilterBuilder::new(&desc, 0, 5, 0, 0, 10)?;
         let column = StringType::from_data(vec!["a", "b", "c", "d", "e"]);
@@ -528,6 +569,7 @@ mod tests {
             enable_inlist_runtime_filter: false,
             enable_min_max_runtime_filter: false,
             spatial_mode: None,
+            build_rows_limit: None,
         };
         let observed_build_rows = Arc::new(AtomicUsize::new(0));
         let mut first = RuntimeFilterLocalBuilder::try_create(
@@ -562,6 +604,142 @@ mod tests {
         let second_packet = second.finish(false)?.packets.unwrap().remove(&0).unwrap();
         assert!(first_packet.bloom.is_some());
         assert!(second_packet.bloom.is_none());
+        Ok(())
+    }
+
+    /// A filter with a build-row limit whose key is `CAST(String AS Int64)`: evaluating it on
+    /// a non-numeric string fails, which lets the tests observe whether the key was evaluated.
+    fn limited_desc(limit: u64) -> RuntimeFilterDesc {
+        let column = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0,
+            data_type: DataType::String,
+            display_name: "build_key".to_string(),
+        });
+        let int64 = DataType::Number(databend_common_expression::types::NumberDataType::Int64);
+        let build_key = databend_common_expression::type_check::check_cast(
+            None,
+            false,
+            column,
+            &int64,
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        RuntimeFilterDesc {
+            id: 0,
+            build_key,
+            probe_targets: vec![],
+            build_table_rows: Some(1_000_000),
+            probe_table_rows: None,
+            enable_bloom_runtime_filter: true,
+            enable_inlist_runtime_filter: true,
+            enable_min_max_runtime_filter: true,
+            spatial_mode: None,
+            build_rows_limit: Some(limit),
+        }
+    }
+
+    fn limited_builder(
+        desc: RuntimeFilterDesc,
+        observed_build_rows: Arc<AtomicUsize>,
+    ) -> Result<RuntimeFilterLocalBuilder> {
+        Ok(RuntimeFilterLocalBuilder::try_create(
+            &FunctionContext::default(),
+            vec![desc],
+            100,
+            100,
+            100,
+            0,
+            10,
+            observed_build_rows,
+        )?
+        .unwrap())
+    }
+
+    fn string_block(values: Vec<&str>) -> DataBlock {
+        DataBlock::new_from_columns(vec![StringType::from_data(values)])
+    }
+
+    #[test]
+    fn test_limited_filter_collects_up_to_the_limit() -> Result<()> {
+        let mut builder = limited_builder(limited_desc(4), Arc::new(AtomicUsize::new(0)))?;
+        builder.add_block(&string_block(vec!["1", "2"]))?;
+        builder.add_block(&string_block(vec!["3", "4"]))?;
+
+        let packet = builder.finish(false)?.packets.unwrap().remove(&0).unwrap();
+        assert!(packet.min_max.is_some());
+        assert_eq!(packet.inlist.unwrap().len(), 4);
+        assert_eq!(packet.bloom.unwrap().len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn test_limited_filter_is_abandoned_past_the_limit() -> Result<()> {
+        let mut builder = limited_builder(limited_desc(3), Arc::new(AtomicUsize::new(0)))?;
+        builder.add_block(&string_block(vec!["1", "2"]))?;
+        // This block crosses the limit. Its key must not be evaluated any more: evaluating it
+        // would fail on the non-numeric value.
+        builder.add_block(&string_block(vec!["3", "not a number"]))?;
+        // The builder stays abandoned and must not start collecting again from an empty state.
+        builder.add_block(&string_block(vec!["5"]))?;
+
+        let packet = builder.finish(false)?;
+        assert_eq!(packet.build_rows, 5);
+        let packet = packet.packets.unwrap().remove(&0).unwrap();
+        assert!(packet.min_max.is_none());
+        assert!(packet.inlist.is_none());
+        assert!(packet.bloom.is_none());
+        Ok(())
+    }
+
+    /// The limit counts the build rows of all threads. A thread that stopped early must make
+    /// the merged filter disappear; merging only the threads that kept collecting would build a
+    /// filter from a subset of the build rows and drop matching probe rows.
+    #[test]
+    fn test_abandoned_thread_drops_the_merged_filter() -> Result<()> {
+        let observed_build_rows = Arc::new(AtomicUsize::new(0));
+        let mut first = limited_builder(limited_desc(3), observed_build_rows.clone())?;
+        let mut second = limited_builder(limited_desc(3), observed_build_rows)?;
+
+        first.add_block(&string_block(vec!["1", "2"]))?;
+        second.add_block(&string_block(vec!["100", "200"]))?;
+
+        let first_packet = first.finish(false)?;
+        let second_packet = second.finish(false)?;
+        assert!(first_packet.packets.as_ref().unwrap()[&0].min_max.is_some());
+        assert!(
+            second_packet.packets.as_ref().unwrap()[&0]
+                .min_max
+                .is_none()
+        );
+
+        for packets in [vec![first_packet.clone(), second_packet.clone()], vec![
+            second_packet,
+            first_packet,
+        ]] {
+            let merged =
+                super::super::merge::merge_join_runtime_filter_packets(packets, 100, 100, 100, 0)?;
+            assert_eq!(merged.build_rows, 4);
+            let merged = merged.packets.unwrap().remove(&0).unwrap();
+            assert!(merged.min_max.is_none());
+            assert!(merged.inlist.is_none());
+            assert!(merged.bloom.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_without_limit_keeps_collecting() -> Result<()> {
+        let desc = RuntimeFilterDesc {
+            build_rows_limit: None,
+            ..limited_desc(0)
+        };
+        let mut builder = limited_builder(desc, Arc::new(AtomicUsize::new(0)))?;
+        builder.add_block(&string_block(vec!["1", "2"]))?;
+        builder.add_block(&string_block(vec!["3", "4"]))?;
+
+        let packet = builder.finish(false)?.packets.unwrap().remove(&0).unwrap();
+        assert!(packet.min_max.is_some());
         Ok(())
     }
 }

@@ -66,4 +66,108 @@ pub struct PhysicalRuntimeFilter {
 
     /// Is a spatial function runtime filter if spatial mode is some.
     pub spatial_mode: Option<SpatialRuntimeFilterMode>,
+
+    /// Stop building this filter once the build side has produced more rows than this.
+    ///
+    /// Set for filters whose build key is expensive to evaluate, see
+    /// [`cast_back_runtime_filter_build_rows_limit`]. `None` keeps the filter for any build
+    /// size, which is also what a plan from a node without this field deserializes to.
+    #[serde(default)]
+    pub build_rows_limit: Option<u64>,
+}
+
+/// Largest build side for which a cast-back runtime filter is built, whatever the probe table.
+pub const CAST_BACK_RUNTIME_FILTER_MAX_BUILD_ROWS: u64 = 100_000;
+
+/// A cast-back runtime filter is only built while the probe table has at least this many rows
+/// per build row.
+pub const CAST_BACK_RUNTIME_FILTER_MIN_PROBE_ROWS_PER_BUILD_ROW: u64 = 500;
+
+/// Build-row limit of a cast-back runtime filter.
+///
+/// A cast-back filter is built from the decimal join key converted back to the integer type of
+/// the probe column. Its key is evaluated on every build row in addition to the join key, and
+/// for a string build column that repeats the string-to-decimal parse. Unlike a filter on a
+/// plain column it therefore has a cost per build row, while its gain is bounded by the size of
+/// the probe scan it can prune.
+///
+/// The limit keeps that cost small in both absolute and relative terms: the filter is dropped
+/// when the build side exceeds [`CAST_BACK_RUNTIME_FILTER_MAX_BUILD_ROWS`], or when the probe
+/// table has fewer than [`CAST_BACK_RUNTIME_FILTER_MIN_PROBE_ROWS_PER_BUILD_ROW`] rows per build
+/// row. Dropping a runtime filter never changes query results.
+pub fn cast_back_runtime_filter_build_rows_limit(probe_table_rows: Option<u64>) -> u64 {
+    match probe_table_rows {
+        Some(rows) => CAST_BACK_RUNTIME_FILTER_MAX_BUILD_ROWS
+            .min(rows / CAST_BACK_RUNTIME_FILTER_MIN_PROBE_ROWS_PER_BUILD_ROW),
+        None => CAST_BACK_RUNTIME_FILTER_MAX_BUILD_ROWS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::Expr;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::NumberDataType;
+
+    use super::*;
+
+    #[test]
+    fn test_cast_back_build_rows_limit() {
+        // Unknown or large probe tables are bounded by the absolute cap.
+        assert_eq!(cast_back_runtime_filter_build_rows_limit(None), 100_000);
+        assert_eq!(
+            cast_back_runtime_filter_build_rows_limit(Some(u64::MAX)),
+            100_000
+        );
+        assert_eq!(
+            cast_back_runtime_filter_build_rows_limit(Some(50_000_000)),
+            100_000
+        );
+        // Smaller probe tables allow one build row per five hundred probe rows.
+        assert_eq!(
+            cast_back_runtime_filter_build_rows_limit(Some(1_000_000)),
+            2_000
+        );
+        assert_eq!(cast_back_runtime_filter_build_rows_limit(Some(499)), 0);
+        assert_eq!(cast_back_runtime_filter_build_rows_limit(Some(0)), 0);
+    }
+
+    /// Plans are exchanged between nodes as JSON. A plan written without the limit field, as a
+    /// node running an earlier build would, must still deserialize, to a filter without limit.
+    #[test]
+    fn test_build_rows_limit_is_optional_on_the_wire() {
+        let filter = PhysicalRuntimeFilter {
+            id: 7,
+            build_key: Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0usize,
+                data_type: DataType::Number(NumberDataType::Int64),
+                display_name: "k".to_string(),
+            })
+            .as_remote_expr(),
+            probe_targets: vec![],
+            build_table_rows: None,
+            probe_table_rows: None,
+            enable_bloom_runtime_filter: true,
+            enable_inlist_runtime_filter: false,
+            enable_min_max_runtime_filter: true,
+            spatial_mode: None,
+            build_rows_limit: Some(123),
+        };
+
+        let mut json = serde_json::to_value(&filter).unwrap();
+        let round_trip: PhysicalRuntimeFilter = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(round_trip.build_rows_limit, Some(123));
+
+        assert!(
+            json.as_object_mut()
+                .unwrap()
+                .remove("build_rows_limit")
+                .is_some()
+        );
+        let without_field: PhysicalRuntimeFilter = serde_json::from_value(json).unwrap();
+        assert_eq!(without_field.id, 7);
+        assert_eq!(without_field.build_rows_limit, None);
+    }
 }
