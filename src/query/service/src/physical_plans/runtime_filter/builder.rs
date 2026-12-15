@@ -41,6 +41,7 @@ use databend_common_sql::plans::ScalarExpr;
 use super::types::PhysicalRuntimeFilter;
 use super::types::PhysicalRuntimeFilters;
 use super::types::SpatialRuntimeFilterMode;
+use super::types::cast_back_runtime_filter_build_rows_limit;
 use crate::sessions::TableContext;
 
 /// Type alias for probe keys with runtime filter information
@@ -438,6 +439,7 @@ pub async fn build_runtime_filter(
     probe_keys: ProbeKeysWithRuntimeFilter,
     build_table_indexes: Vec<Option<IndexType>>,
     spatial_modes: Vec<Option<SpatialRuntimeFilterMode>>,
+    cast_back_keys: Vec<bool>,
 ) -> Result<PhysicalRuntimeFilters> {
     if !ctx.get_settings().get_enable_join_runtime_filter()? {
         return Ok(Default::default());
@@ -479,12 +481,14 @@ pub async fn build_runtime_filter(
         is_null_equal,
         build_table_index,
         spatial_mode,
+        is_cast_back_key,
     ) in build_keys
         .iter()
         .zip(probe_keys.into_iter())
         .zip(build_table_indexes.into_iter())
         .zip(spatial_modes.into_iter())
-        .filter_map(|(((b, p), table_idx), spatial_mode)| {
+        .zip(cast_back_keys.into_iter())
+        .filter_map(|((((b, p), table_idx), spatial_mode), is_cast_back_key)| {
             p.map(|(p, scan_id, table_index, column_idx, is_null_equal)| {
                 (
                     b,
@@ -495,6 +499,7 @@ pub async fn build_runtime_filter(
                     is_null_equal,
                     table_idx,
                     spatial_mode,
+                    is_cast_back_key,
                 )
             })
         })
@@ -531,7 +536,23 @@ pub async fn build_runtime_filter(
         let enable_min_max_runtime_filter =
             !is_null_equal && is_type_supported_for_min_max_filter(&data_type);
 
-        let enable_inlist_runtime_filter = !is_null_equal && spatial_mode.is_none();
+        // A cast-back key costs a cast per build row, so it gets a build-row limit sized by
+        // the probe table. Its inlist filter is not built: when the values cannot prune a
+        // block, checking every block against them costs more than the join saves.
+        let build_rows_limit = if is_cast_back_key {
+            let probe_rows = match probe_table_rows {
+                Some(rows) => Some(rows),
+                None => {
+                    get_build_table_rows(ctx.clone(), metadata, Some(probe_table_index)).await?
+                }
+            };
+            Some(cast_back_runtime_filter_build_rows_limit(probe_rows))
+        } else {
+            None
+        };
+
+        let enable_inlist_runtime_filter =
+            !is_null_equal && spatial_mode.is_none() && !is_cast_back_key;
 
         // Create and add the runtime filter
         let runtime_filter = PhysicalRuntimeFilter {
@@ -544,6 +565,7 @@ pub async fn build_runtime_filter(
             enable_inlist_runtime_filter,
             enable_min_max_runtime_filter,
             spatial_mode,
+            build_rows_limit,
         };
         filters.push(runtime_filter);
     }

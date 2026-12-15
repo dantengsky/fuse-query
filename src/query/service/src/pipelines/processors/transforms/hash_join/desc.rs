@@ -86,6 +86,8 @@ pub struct RuntimeFilterDesc {
     pub enable_inlist_runtime_filter: bool,
     pub enable_min_max_runtime_filter: bool,
     pub spatial_mode: Option<SpatialRuntimeFilterMode>,
+    /// Stop building this filter once the build side has more rows than this.
+    pub build_rows_limit: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -117,6 +119,7 @@ impl From<&PhysicalRuntimeFilter> for RuntimeFilterDesc {
             enable_inlist_runtime_filter: runtime_filter.enable_inlist_runtime_filter,
             enable_min_max_runtime_filter: runtime_filter.enable_min_max_runtime_filter,
             spatial_mode: runtime_filter.spatial_mode.clone(),
+            build_rows_limit: runtime_filter.build_rows_limit,
         }
     }
 }

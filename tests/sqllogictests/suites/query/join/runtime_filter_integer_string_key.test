@@ -93,6 +93,81 @@ select p.id, b.text_key from rf_str_build b join rf_int_probe p on p.id = b.text
 42 42
 9223372036854775807 9223372036854775807
 
+# A cast-back runtime filter is abandoned once the build side has more rows than its limit
+# (one build row per five hundred probe-table rows, here 20). The build rows below arrive as
+# three blocks of 15 rows, so the filter is collected for the first block and abandoned
+# afterwards.
+# An abandoned filter must be dropped as a whole: results are the same with and without
+# runtime filters, on both hash join implementations.
+statement ok
+create or replace table rf_str_build_blocks (text_key String null);
+
+statement ok
+insert into rf_str_build_blocks select to_string(number * 7) from numbers(15);
+
+statement ok
+insert into rf_str_build_blocks select to_string(5000 + number * 7) from numbers(15);
+
+statement ok
+insert into rf_str_build_blocks select to_string(9000 + number * 7) || '.0' from numbers(15);
+
+statement ok
+create or replace table rf_str_build_large (text_key String null);
+
+statement ok
+insert into rf_str_build_large select to_string(number * 3 - 100) from numbers(4000);
+
+statement ok
+set enable_join_runtime_filter = 0;
+
+query III
+select count(*), sum(p.id), max(p.id) from rf_int_probe p join rf_str_build_blocks b on p.id = b.text_key;
+----
+45 212205 9098
+
+query III
+select count(*), sum(p.id), max(p.id) from rf_int_probe p join rf_str_build_large b on p.id = b.text_key;
+----
+3334 16634993 9989
+
+statement ok
+set enable_join_runtime_filter = 1;
+
+statement ok
+set enable_experimental_new_join = 1;
+
+query III
+select count(*), sum(p.id), max(p.id) from rf_int_probe p join rf_str_build_blocks b on p.id = b.text_key;
+----
+45 212205 9098
+
+query III
+select count(*), sum(p.id), max(p.id) from rf_int_probe p join rf_str_build_large b on p.id = b.text_key;
+----
+3334 16634993 9989
+
+statement ok
+set enable_experimental_new_join = 0;
+
+query III
+select count(*), sum(p.id), max(p.id) from rf_int_probe p join rf_str_build_blocks b on p.id = b.text_key;
+----
+45 212205 9098
+
+query III
+select count(*), sum(p.id), max(p.id) from rf_int_probe p join rf_str_build_large b on p.id = b.text_key;
+----
+3334 16634993 9989
+
+statement ok
+unset enable_experimental_new_join;
+
+statement ok
+drop table rf_str_build_blocks;
+
+statement ok
+drop table rf_str_build_large;
+
 statement ok
 drop table rf_int_probe;
 
