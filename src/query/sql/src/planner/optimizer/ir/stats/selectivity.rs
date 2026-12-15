@@ -355,12 +355,27 @@ fn apply_unconstrained_filter(column_stat: &mut ColumnStat, selectivity: f64) {
     }
 }
 
-fn is_comparison(expr: &Expr<ColumnBinding>) -> bool {
-    matches!(
-        expr,
-        Expr::FunctionCall(call)
-            if ComparisonOp::try_from_func_name(&call.function.signature.name).is_some()
-    )
+fn as_comparison(expr: &Expr<ColumnBinding>) -> Option<(ComparisonOp, &ExprCall)> {
+    let Expr::FunctionCall(call) = expr else {
+        return None;
+    };
+    let op = ComparisonOp::try_from_func_name(&call.function.signature.name)?;
+    Some((op, call))
+}
+
+/// Limits what an estimate made with the planning-time clock may claim.
+///
+/// The clock exists to recognise a selective query-time window, which the
+/// unknown-filter default overestimates badly on a large table. It must not
+/// raise an estimate above that default: a window matching most rows would
+/// then drop out of a conjunction (which keeps the smallest conjunct) and the
+/// filtered input would look as large as an unfiltered one, flipping the
+/// hash-join build side the other way.
+fn cap_planning_clock_selectivity(selectivity: Selectivity) -> Selectivity {
+    match selectivity {
+        Selectivity::N(n) if n >= DEFAULT_SELECTIVITY => Selectivity::Unknown,
+        selectivity => selectivity,
+    }
 }
 
 /// Zero-argument functions that are constant within one query execution.
@@ -489,8 +504,35 @@ impl SelectivityVisitor<'_> {
     }
 
     fn compute_comparison(&mut self, op: ComparisonOp, func: &ExprCall) -> Result<Selectivity> {
+        let (selectivity, overrides_before_clock) = self.compute_uncapped_comparison(op, func)?;
+        let Some(overrides_before_clock) = overrides_before_clock else {
+            return Ok(selectivity);
+        };
+        let selectivity = cap_planning_clock_selectivity(selectivity);
+        if matches!(selectivity, Selectivity::Unknown) {
+            // An unknown filter knows nothing about the column either: drop the
+            // range the clock value narrowed it to, so the column statistics
+            // are scaled with the others instead of keeping every distinct
+            // value for a fifth of the rows.
+            self.overrides = overrides_before_clock;
+        }
+        Ok(selectivity)
+    }
+
+    /// Estimates a comparison without the planning-clock cap.
+    ///
+    /// When the estimate relies on the planning-time clock, the column
+    /// statistics overrides as they were before it are returned as well. The
+    /// caller applies [`cap_planning_clock_selectivity`] to the predicate it
+    /// finally estimates, which for `NOT (comparison)` is the negated
+    /// selectivity, and can restore the overrides if that is an unknown filter.
+    fn compute_uncapped_comparison(
+        &mut self,
+        op: ComparisonOp,
+        func: &ExprCall,
+    ) -> Result<(Selectivity, Option<ColumnStatSet>)> {
         if Expr::FunctionCall(func.clone()).is_deterministic(&BUILTIN_FUNCTIONS) {
-            return self.compute_deterministic_comparison(op, func);
+            return Ok((self.compute_deterministic_comparison(op, func)?, None));
         }
 
         // A bound such as `now()` or `subtract_minutes(now(), 30)` is constant
@@ -499,9 +541,10 @@ impl SelectivityVisitor<'_> {
         // flat 20% for a narrow time window can exceed every dimension table
         // and flip the hash-join build side onto them.
         let Some(func) = self.fold_query_time_functions(func) else {
-            return Ok(Selectivity::Unknown);
+            return Ok((Selectivity::Unknown, None));
         };
-        Ok(match self.compute_deterministic_comparison(op, &func) {
+        let overrides_before_clock = self.overrides.clone();
+        let selectivity = match self.compute_deterministic_comparison(op, &func) {
             // The clock value is only an estimate of the execution-time one, so
             // it may refine the selectivity but never prove the filter empty or
             // always true.
@@ -516,7 +559,8 @@ impl SelectivityVisitor<'_> {
                 log::warn!(code; "Failed to estimate a comparison against a query-time function");
                 Selectivity::Unknown
             }
-        })
+        };
+        Ok((selectivity, Some(overrides_before_clock)))
     }
 
     /// Replaces query-time functions in the comparison arguments with their
@@ -923,8 +967,24 @@ impl SelectivityVisitor<'_> {
 
             "not" => {
                 let mut sub_visitor = self.spawn_child();
-                sub_visitor.visit_expr(&func.args[0])?;
-                self.selectivity = match sub_visitor.selectivity {
+                let comparison = as_comparison(&func.args[0]);
+                // Negate the comparison as estimated, before the planning-clock
+                // cap: `NOT (ts < now() - 1h)` is the selective window
+                // `ts >= now() - 1h`, and capping its operand (which matches
+                // every row) first would turn it into an unknown filter.
+                let uses_planning_clock = match comparison {
+                    Some((op, call)) => {
+                        let (selectivity, overrides_before_clock) =
+                            sub_visitor.compute_uncapped_comparison(op, call)?;
+                        sub_visitor.selectivity = selectivity;
+                        overrides_before_clock.is_some()
+                    }
+                    None => {
+                        sub_visitor.visit_expr(&func.args[0])?;
+                        false
+                    }
+                };
+                let negated = match sub_visitor.selectivity {
                     Selectivity::Zero => Selectivity::All,
                     Selectivity::All => Selectivity::Zero,
                     Selectivity::StatisticsZero(_) => Selectivity::Unknown,
@@ -935,7 +995,7 @@ impl SelectivityVisitor<'_> {
                     // make any input look safe to broadcast. Other operands
                     // (`x IS NULL` is `not(is_not_null(x))`, `NOT LIKE`) keep
                     // their plain complement.
-                    Selectivity::N(n) if n >= 1.0 && is_comparison(&func.args[0]) => {
+                    Selectivity::N(n) if n >= 1.0 && comparison.is_some() => {
                         Selectivity::StatisticsZero(StaleRangeSelectivity {
                             expected: SMALL_SELECTIVITY,
                             bound: DEFAULT_SELECTIVITY,
@@ -943,6 +1003,11 @@ impl SelectivityVisitor<'_> {
                     }
                     Selectivity::N(n) => Selectivity::N(1.0 - n),
                     selectivity => selectivity,
+                };
+                self.selectivity = if uses_planning_clock {
+                    cap_planning_clock_selectivity(negated)
+                } else {
+                    negated
                 };
             }
 
@@ -1545,8 +1610,8 @@ mod tests {
 
     // Statistics are derived without the query context. A range predicate
     // against `now()` is estimated with the planning-time clock: it must not
-    // fold to the Unix epoch, must not collapse to the 20% unknown-filter
-    // default, and must never prove the filter empty.
+    // fold to the Unix epoch, a selective window must not collapse to the 20%
+    // unknown-filter default, and it must never prove the filter empty.
     #[test]
     fn test_query_time_function_comparison_uses_planning_clock() -> Result<()> {
         let column_index = Symbol::new(0);
@@ -1568,11 +1633,15 @@ mod tests {
             })
         };
 
-        // Every row is older than the current time.
+        // Every row is older than the current time. The clock may only lower
+        // an estimate, so a window matching every row stays an unknown filter.
         let before_now = timestamp_comparison_predicate(column_index, ComparisonOp::LT, now());
         let mut estimator =
             SelectivityEstimator::new(column_stats.clone(), StatCardinality::estimate(100.0));
-        assert_eq!(estimator.apply(std::slice::from_ref(&before_now))?, 100.0);
+        assert_eq!(
+            estimator.apply(std::slice::from_ref(&before_now))?,
+            100.0 * DEFAULT_SELECTIVITY
+        );
         assert!(!estimator.is_proven_empty());
         assert!(!estimator.uses_stale_range_statistics());
 
@@ -1591,7 +1660,10 @@ mod tests {
         );
         let mut estimator =
             SelectivityEstimator::new(column_stats.clone(), StatCardinality::exact(100));
-        assert_eq!(estimator.apply(&[after_start, before_now])?, 100.0);
+        assert_eq!(
+            estimator.apply(&[after_start, before_now])?,
+            100.0 * DEFAULT_SELECTIVITY
+        );
         assert!(!estimator.is_proven_empty());
 
         // A window that starts after the newest row the statistics know about
@@ -1624,6 +1696,109 @@ mod tests {
                 estimator.max_cardinality(rows, 1_000_000.0),
                 1_000_000.0 * DEFAULT_SELECTIVITY
             );
+        }
+        Ok(())
+    }
+
+    // The planning clock may lower an estimate below the unknown-filter default
+    // but never raise it above. Otherwise a query-time window matching most rows
+    // disappears from a conjunction, the filtered join input is estimated like
+    // the unfiltered one, and the hash-join build side can flip onto the larger
+    // input.
+    #[test]
+    fn test_planning_clock_never_raises_estimate_above_unknown_filter() -> Result<()> {
+        let ts_index = Symbol::new(0);
+        let key_index = Symbol::new(1);
+        let now = || {
+            ScalarExpr::FunctionCall(FunctionCall {
+                span: None,
+                func_name: "now".to_string(),
+                params: vec![],
+                arguments: vec![],
+            })
+        };
+        let not = |argument: ScalarExpr| {
+            ScalarExpr::FunctionCall(FunctionCall {
+                span: None,
+                func_name: "not".to_string(),
+                params: vec![],
+                arguments: vec![argument],
+            })
+        };
+        let key_stat = ColumnStat {
+            min: Datum::UInt(1),
+            max: Datum::UInt(3),
+            ndv: StatEstimate::exact(3.0),
+            null_count: StatCount::Exact(0),
+            histogram: None,
+        };
+        let rows = 3_000_000.0;
+
+        // Timestamps in 2025: `ts < now()` matches every row.
+        let mut column_stats = ColumnStatSet::new();
+        column_stats.insert(ts_index, ColumnStat {
+            min: Datum::Int(1_735_689_600_000_000),
+            max: Datum::Int(1_767_225_600_000_000),
+            ndv: StatEstimate::exact(100.0),
+            null_count: StatCount::Exact(0),
+            histogram: None,
+        });
+        column_stats.insert(key_index, key_stat.clone());
+
+        // An equality on one of three values alone keeps a third of the rows.
+        let key_filter = uint_comparison_predicate(key_index, ComparisonOp::Equal, 1);
+        let mut estimator =
+            SelectivityEstimator::new(column_stats.clone(), StatCardinality::estimate(rows));
+        let key_only = estimator.apply(std::slice::from_ref(&key_filter))?;
+        assert_eq!(key_only, rows / 3.0);
+
+        // Adding the window must not leave the estimate at that third.
+        let before_now = timestamp_comparison_predicate(ts_index, ComparisonOp::LT, now());
+        let mut estimator =
+            SelectivityEstimator::new(column_stats, StatCardinality::estimate(rows));
+        let with_window = estimator.apply(&[key_filter, before_now])?;
+        assert_eq!(with_window, rows * DEFAULT_SELECTIVITY);
+        assert!(with_window < key_only);
+        assert!(!estimator.is_proven_empty());
+        assert!(!estimator.uses_stale_range_statistics());
+        // The window is an unknown filter for its column as well: the range is
+        // not narrowed to the clock value, and the distinct values shrink with
+        // the rows.
+        let ts_stat = estimator.into_column_stats().remove(&ts_index).unwrap();
+        assert_eq!(ts_stat.max, Datum::Int(1_767_225_600_000_000));
+        assert!(ts_stat.ndv.expected < 100.0);
+
+        // Timestamps spread evenly over the thousand years after 1970, so the
+        // current time splits the range into a small part below it and a large
+        // part above it, whenever this test runs.
+        let mut column_stats = ColumnStatSet::new();
+        column_stats.insert(ts_index, ColumnStat {
+            min: Datum::Int(0),
+            max: Datum::Int(31_556_952_000_000_000),
+            ndv: StatEstimate::exact(1_000_000.0),
+            null_count: StatCount::Exact(0),
+            histogram: None,
+        });
+        let estimate = |predicate: ScalarExpr| -> Result<f64> {
+            let mut estimator =
+                SelectivityEstimator::new(column_stats.clone(), StatCardinality::estimate(rows));
+            let estimated = estimator.apply(&[predicate])?;
+            assert!(!estimator.is_proven_empty());
+            Ok(estimated)
+        };
+        let before = || timestamp_comparison_predicate(ts_index, ComparisonOp::LT, now());
+        let after = || timestamp_comparison_predicate(ts_index, ComparisonOp::GTE, now());
+
+        // The selective side keeps its statistics-based estimate, written
+        // directly or as a negation.
+        for selective in [before(), not(after())] {
+            let estimated = estimate(selective)?;
+            assert!(estimated > 0.0);
+            assert!(estimated < rows * DEFAULT_SELECTIVITY);
+        }
+        // The non-selective side stays an unknown filter in both forms.
+        for wide in [after(), not(before())] {
+            assert_eq!(estimate(wide)?, rows * DEFAULT_SELECTIVITY);
         }
         Ok(())
     }
