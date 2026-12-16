@@ -298,9 +298,7 @@ impl Binder {
             ));
         }
         // Update the cte_info of the recursive cte
-        bind_context
-            .cte_context
-            .cte_map
+        Arc::make_mut(&mut bind_context.cte_context.cte_map)
             .entry(cte_name.to_string())
             .and_modify(|cte_info| {
                 cte_info.columns = new_bind_ctx.columns.clone();

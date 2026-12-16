@@ -417,7 +417,9 @@ impl Binder {
                 ));
             }
             // Add recursive cte's columns to cte info
-            let mut_cte_info = bind_context.cte_context.cte_map.get_mut(cte_name).unwrap();
+            let mut_cte_info = Arc::make_mut(&mut bind_context.cte_context.cte_map)
+                .get_mut(cte_name)
+                .unwrap();
             // The recursive cte may be used by multiple times in main query, so clear cte_info's columns
             mut_cte_info.columns.clear();
             for column in left_bind_context.columns.iter() {

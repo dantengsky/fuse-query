@@ -204,7 +204,10 @@ pub struct BindContext {
 pub struct CteContext {
     /// If the `BindContext` is created from a CTE, record the cte name
     pub cte_name: Option<String>,
-    pub cte_map: Box<IndexMap<String, CteInfo>>,
+    /// Shared copy-on-write: cloning a `BindContext` only bumps the refcount,
+    /// writers must go through `Arc::make_mut`, so every context still owns a
+    /// logically independent map, exactly like the former deep copy.
+    pub cte_map: Arc<IndexMap<String, CteInfo>>,
 }
 
 impl CteContext {
@@ -220,7 +223,7 @@ impl CteContext {
                 merged_cte_map.insert(left_key.clone(), merged_value);
             }
         }
-        self.cte_map = Box::new(merged_cte_map);
+        self.cte_map = Arc::new(merged_cte_map);
     }
 
     // Set cte context to current `BindContext`.
@@ -1051,4 +1054,72 @@ pub fn apply_alias_for_columns(
         columns[index].column_name = column_name;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_ast::ast::Statement;
+    use databend_common_ast::parser::Dialect;
+    use databend_common_ast::parser::parse_sql;
+    use databend_common_ast::parser::tokenize_sql;
+
+    use super::*;
+
+    fn cte_info(sql: &str, alias: &str) -> CteInfo {
+        let tokens = tokenize_sql(sql).unwrap();
+        let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+        let Statement::Query(query) = stmt else {
+            unreachable!("expect a query statement")
+        };
+        CteInfo {
+            columns_alias: vec![alias.to_string()],
+            query: *query,
+            recursive: false,
+            logical_recursive_cte_id: None,
+            columns: vec![],
+            materialized_cte_info: None,
+            user_specified_materialized: false,
+        }
+    }
+
+    // Cloning a bind context must not deep copy the CTE map (that copy made
+    // binding of queries with many inlined CTEs quadratic), while a write in one
+    // context must still stay invisible to every other context.
+    #[test]
+    fn test_cte_map_is_shared_and_copy_on_write() -> Result<()> {
+        let mut parent = BindContext::new();
+        Arc::make_mut(&mut parent.cte_context.cte_map)
+            .insert("c1".to_string(), cte_info("SELECT 1 AS n", "n"));
+
+        let cloned = parent.clone();
+        assert!(Arc::ptr_eq(
+            &parent.cte_context.cte_map,
+            &cloned.cte_context.cte_map
+        ));
+
+        let mut child = BindContext::with_parent(parent.clone())?;
+        assert!(Arc::ptr_eq(
+            &parent.cte_context.cte_map,
+            &child.cte_context.cte_map
+        ));
+
+        let child_map = Arc::make_mut(&mut child.cte_context.cte_map);
+        child_map.get_mut("c1").unwrap().columns_alias = vec!["m".to_string()];
+        child_map.insert("c2".to_string(), cte_info("SELECT 2 AS k", "k"));
+
+        assert!(!Arc::ptr_eq(
+            &parent.cte_context.cte_map,
+            &child.cte_context.cte_map
+        ));
+        assert_eq!(parent.cte_context.cte_map.len(), 1);
+        assert_eq!(parent.cte_context.cte_map["c1"].columns_alias, vec![
+            "n".to_string()
+        ]);
+        assert_eq!(cloned.cte_context.cte_map.len(), 1);
+        assert_eq!(child.cte_context.cte_map.len(), 2);
+        assert_eq!(child.cte_context.cte_map["c1"].columns_alias, vec![
+            "m".to_string()
+        ]);
+        Ok(())
+    }
 }
