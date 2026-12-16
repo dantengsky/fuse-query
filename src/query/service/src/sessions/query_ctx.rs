@@ -695,6 +695,12 @@ impl QueryContext {
             enabled: bool,
         }
 
+        // Called when every pipeline of the query finishes, but only the first call with
+        // filters logs anything. Skip the snapshot once that has happened.
+        if self.shared.runtime_filter_state.is_logged() {
+            return;
+        }
+
         let runtime_filters = self.shared.runtime_filter_state.runtime_filter_reports();
         let mut snapshots: Vec<(IndexType, Vec<FilterLogEntry>)> = Vec::new();
         for (scan_id, reports) in runtime_filters {
@@ -705,9 +711,7 @@ impl QueryContext {
             let filters = self
                 .shared
                 .runtime_filter_state
-                .get_runtime_filters(scan_id)
-                .into_iter()
-                .map(|entry| FilterLogEntry {
+                .map_runtime_filters(scan_id, |entry| FilterLogEntry {
                     filter_id: entry.id,
                     probe_expr: entry.probe_expr.sql_display(),
                     bloom_column: entry.bloom.as_ref().map(|bloom| bloom.column_name.clone()),
@@ -719,8 +723,7 @@ impl QueryContext {
                     build_rows: entry.build_rows,
                     build_table_rows: entry.build_table_rows,
                     enabled: entry.enabled,
-                })
-                .collect::<Vec<_>>();
+                });
 
             if !filters.is_empty() {
                 snapshots.push((scan_id, filters));

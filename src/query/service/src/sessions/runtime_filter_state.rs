@@ -41,6 +41,11 @@ impl RuntimeFilterState {
         !self.runtime_filter_logged.swap(true, Ordering::SeqCst)
     }
 
+    /// Whether the runtime filter stats of the query have already been logged.
+    pub fn is_logged(&self) -> bool {
+        self.runtime_filter_logged.load(Ordering::SeqCst)
+    }
+
     pub fn clear(&self) {
         self.runtime_filters.write().clear();
         self.runtime_filter_ready.write().clear();
@@ -93,6 +98,21 @@ impl RuntimeFilterState {
             .read()
             .get(&id)
             .map(|v| v.filters.clone())
+            .unwrap_or_default()
+    }
+
+    /// Maps the runtime filters of a scan by reference. Unlike `get_runtime_filters` it does
+    /// not clone the filter expressions; an inlist filter holds one comparison per distinct
+    /// build key, so cloning it is expensive.
+    pub fn map_runtime_filters<T>(
+        &self,
+        id: usize,
+        f: impl FnMut(&RuntimeFilterEntry) -> T,
+    ) -> Vec<T> {
+        self.runtime_filters
+            .read()
+            .get(&id)
+            .map(|v| v.filters.iter().map(f).collect())
             .unwrap_or_default()
     }
 
@@ -149,5 +169,72 @@ impl RuntimeFilterState {
                     .any(|entry| entry.bloom.is_some())
             })
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
+    use databend_common_catalog::runtime_filter_info::RuntimeFilterInfo;
+    use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::Expr;
+    use databend_common_expression::types::DataType;
+
+    use super::RuntimeFilterState;
+
+    fn entry(id: usize) -> RuntimeFilterEntry {
+        RuntimeFilterEntry {
+            id,
+            probe_expr: Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: format!("c{id}"),
+                data_type: DataType::String,
+                display_name: format!("c{id}"),
+            }),
+            bloom: None,
+            spatial: None,
+            inlist: None,
+            inlist_value_count: 0,
+            min_max: None,
+            stats: Arc::new(RuntimeFilterStats::new()),
+            build_rows: id * 10,
+            build_table_rows: None,
+            adaptive_bloom: false,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn test_map_runtime_filters_matches_get_runtime_filters() {
+        let state = RuntimeFilterState::default();
+        state.set_runtime_filter(HashMap::from([(7, RuntimeFilterInfo {
+            filters: vec![entry(1), entry(2)],
+        })]));
+
+        let mapped = state.map_runtime_filters(7, |entry| (entry.id, entry.build_rows));
+        let cloned = state
+            .get_runtime_filters(7)
+            .into_iter()
+            .map(|entry| (entry.id, entry.build_rows))
+            .collect::<Vec<_>>();
+        assert_eq!(mapped, vec![(1, 10), (2, 20)]);
+        assert_eq!(mapped, cloned);
+        assert!(state.map_runtime_filters(8, |entry| entry.id).is_empty());
+    }
+
+    #[test]
+    fn test_is_logged_follows_should_log() {
+        let state = RuntimeFilterState::default();
+        assert!(!state.is_logged());
+        assert!(state.should_log());
+        assert!(state.is_logged());
+        assert!(!state.should_log());
+        state.clear();
+        assert!(!state.is_logged());
+        assert!(state.should_log());
     }
 }
