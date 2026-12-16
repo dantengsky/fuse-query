@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_ast::Span;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterBloom;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterInfo;
@@ -24,13 +25,15 @@ use databend_common_catalog::sbbf::Sbbf;
 use databend_common_catalog::sbbf::SbbfAtomic;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Cast;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
 use databend_common_expression::Domain;
 use databend_common_expression::Expr;
-use databend_common_expression::RawExpr;
+use databend_common_expression::FunctionCall;
 use databend_common_expression::Scalar;
+use databend_common_expression::cast_scalar;
 use databend_common_expression::type_check;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDomain;
@@ -160,41 +163,193 @@ fn build_inlist_filter(inlist: Column, probe_key: &Expr<String>) -> Result<(Expr
     }
     let probe_key = resolve_probe_column_ref(probe_key);
 
+    // Builds the same expression as type checking
+    // `or_filters(eq(probe_key, v1), ..., eq(probe_key, vn))` as a whole, without resolving the
+    // `eq` overload once per value: `type_check::check` checks every argument, narrows integer
+    // constants of `eq` and then resolves the function from the argument types only, so values
+    // whose arguments end up with the same types share one resolution.
     let probe_data_type = probe_key.data_type.clone();
-    let raw_probe_key = RawExpr::ColumnRef {
+    let probe_column = Expr::ColumnRef(ColumnRef {
         span: probe_key.span,
         id: probe_key.id.to_string(),
         data_type: probe_key.data_type.clone(),
         display_name: probe_key.display_name.clone(),
-    };
+    });
 
-    let eq_exprs: Vec<RawExpr<String>> = inlist
-        .iter()
-        .map(|scalar_ref| RawExpr::FunctionCall {
-            span: None,
-            name: "eq".to_string(),
-            params: vec![],
-            args: vec![raw_probe_key.clone(), RawExpr::Constant {
+    let mut resolved: Vec<ResolvedEq> = Vec::new();
+    let mut eq_exprs = Vec::with_capacity(inlist_value_count);
+    for scalar_ref in inlist.iter() {
+        let mut args = vec![
+            probe_column.clone(),
+            Expr::Constant(Constant {
                 span: None,
                 scalar: scalar_ref.to_owned(),
-                data_type: Some(probe_data_type.clone()),
-            }],
-        })
-        .collect();
+                data_type: probe_data_type.clone(),
+            }),
+        ];
+        narrow_eq_integer_constant(&mut args);
+        eq_exprs.push(check_inlist_eq(&mut resolved, &args)?);
+    }
 
-    let or_filters_expr = if eq_exprs.len() == 1 {
-        eq_exprs[0].clone()
+    let expr = if eq_exprs.len() == 1 {
+        eq_exprs.pop().unwrap()
     } else {
-        RawExpr::FunctionCall {
-            span: None,
-            name: "or_filters".to_string(),
-            params: vec![],
-            args: eq_exprs,
-        }
+        type_check::check_function(None, "or_filters", &[], &eq_exprs, &BUILTIN_FUNCTIONS)?
     };
-
-    let expr = type_check::check(&or_filters_expr, &BUILTIN_FUNCTIONS)?;
     Ok((expr, inlist_value_count))
+}
+
+/// Private copy of the integer narrowing that `type_check::check` applies to the arguments of
+/// a two-argument `eq` before resolving it (the issue 11541 block in `type_check.rs`):
+/// c:int16 = 12456 will be resolved as `to_int32(c) == to_int32(12456)`, which hurts the bloom
+/// filter, so the literal is cast to the data type of the column when it fits.
+///
+/// It must stay identical to that block. It is copied instead of shared because moving the
+/// block out of `type_check::check` changes the code generation of the expression crate's type
+/// checking hot path, which measured 8-10% slower for expressions with integer constants. The
+/// differential tests below compare against the real `type_check::check` of the whole raw
+/// expression, so the mixed integer type and randomized tests fail if the two diverge.
+fn narrow_eq_integer_constant(args: &mut [Expr<String>]) {
+    if args.len() != 2 {
+        return;
+    }
+
+    match args {
+        [
+            e,
+            Expr::Constant(Constant {
+                span,
+                scalar,
+                data_type,
+            }),
+        ]
+        | [
+            Expr::Constant(Constant {
+                span,
+                scalar,
+                data_type,
+            }),
+            e,
+        ] => {
+            let src_ty = data_type.remove_nullable();
+            let dest_ty = e.data_type().remove_nullable();
+
+            if dest_ty.is_integer() && src_ty.is_integer() {
+                if let Ok(casted_scalar) =
+                    cast_scalar(*span, scalar.clone(), &dest_ty, &BUILTIN_FUNCTIONS)
+                {
+                    *scalar = casted_scalar;
+                    *data_type = scalar.as_ref().infer_data_type();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `type_check::check_function("eq", args)`, reusing the resolution of earlier arguments of the
+/// same types when it can be replayed.
+fn check_inlist_eq(resolved: &mut Vec<ResolvedEq>, args: &[Expr<String>]) -> Result<Expr<String>> {
+    let arg_types = args
+        .iter()
+        .map(|arg| arg.data_type().clone())
+        .collect::<Vec<_>>();
+    let known = resolved.iter().find(|r| r.arg_types == arg_types);
+    if let Some(expr) = known.and_then(|r| r.rebuild(args)) {
+        return Ok(expr);
+    }
+
+    // First arguments of these types, or a resolution that cannot be replayed.
+    let expr = type_check::check_function(None, "eq", &[], args, &BUILTIN_FUNCTIONS)?;
+    if known.is_none() {
+        resolved.push(ResolvedEq::new(arg_types, args, &expr));
+    }
+    Ok(expr)
+}
+
+/// How `type_check::check_function` rewrote one argument of a call.
+enum ArgRewrite {
+    Keep,
+    Cast {
+        span: Span,
+        is_try: bool,
+        dest_type: DataType,
+    },
+}
+
+/// The resolution of `eq(probe_key, constant)` for one list of argument types.
+///
+/// `check_function` picks the overload, return type and generics from the argument types and
+/// returns every argument either unchanged or wrapped in one `Cast` (see `check_cast`), so the
+/// call for other arguments of the same types only differs in the arguments.
+struct ResolvedEq {
+    arg_types: Vec<DataType>,
+    expr: Expr<String>,
+    /// `None` when `expr` is not a call whose arguments have one of the shapes above; every
+    /// value with these argument types is then checked in full.
+    rewrites: Option<Vec<ArgRewrite>>,
+}
+
+impl ResolvedEq {
+    fn new(arg_types: Vec<DataType>, args: &[Expr<String>], expr: &Expr<String>) -> Self {
+        let rewrites = match expr {
+            Expr::FunctionCall(call) if call.args.len() == args.len() => call
+                .args
+                .iter()
+                .zip(args)
+                .map(|(checked, original)| match checked {
+                    _ if checked == original => Some(ArgRewrite::Keep),
+                    Expr::Cast(cast) if cast.expr.as_ref() == original => Some(ArgRewrite::Cast {
+                        span: cast.span,
+                        is_try: cast.is_try,
+                        dest_type: cast.dest_type.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>(),
+            _ => None,
+        };
+
+        ResolvedEq {
+            arg_types,
+            expr: expr.clone(),
+            rewrites,
+        }
+    }
+
+    /// The call `check_function` returns for `args`, which have the types of `self.arg_types`.
+    fn rebuild(&self, args: &[Expr<String>]) -> Option<Expr<String>> {
+        let (Expr::FunctionCall(call), Some(rewrites)) = (&self.expr, &self.rewrites) else {
+            return None;
+        };
+
+        let args = args
+            .iter()
+            .zip(rewrites)
+            .map(|(arg, rewrite)| match rewrite {
+                ArgRewrite::Keep => arg.clone(),
+                ArgRewrite::Cast {
+                    span,
+                    is_try,
+                    dest_type,
+                } => Expr::Cast(Cast {
+                    span: *span,
+                    is_try: *is_try,
+                    expr: Box::new(arg.clone()),
+                    dest_type: dest_type.clone(),
+                }),
+            })
+            .collect();
+
+        Some(Expr::FunctionCall(FunctionCall {
+            span: call.span,
+            id: call.id.clone(),
+            function: call.function.clone(),
+            generics: call.generics.clone(),
+            args,
+            return_type: call.return_type.clone(),
+        }))
+    }
 }
 
 fn build_min_max_filter(
@@ -333,6 +488,8 @@ fn resolve_probe_column_ref(probe_key: &Expr<String>) -> &ColumnRef<String> {
 mod tests {
     use std::collections::HashMap;
 
+    use databend_common_exception::Result;
+    use databend_common_expression::Column;
     use databend_common_expression::ColumnBuilder;
     use databend_common_expression::ColumnRef;
     use databend_common_expression::Constant;
@@ -340,15 +497,26 @@ mod tests {
     use databend_common_expression::Domain;
     use databend_common_expression::Expr;
     use databend_common_expression::FunctionContext;
+    use databend_common_expression::RawExpr;
     use databend_common_expression::Scalar;
+    use databend_common_expression::type_check;
     use databend_common_expression::types::DataType;
+    use databend_common_expression::types::DecimalScalar;
+    use databend_common_expression::types::DecimalSize;
+    use databend_common_expression::types::F32;
+    use databend_common_expression::types::F64;
     use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::NumberScalar;
+    use databend_common_expression::types::i256;
     use databend_common_functions::BUILTIN_FUNCTIONS;
     use geo_index::rtree::RTreeBuilder;
     use geo_index::rtree::sort::HilbertSort;
 
+    use super::ResolvedEq;
     use super::build_inlist_filter;
     use super::build_runtime_filter_infos;
+    use super::check_inlist_eq;
+    use super::resolve_probe_column_ref;
     use crate::physical_plans::SpatialRuntimeFilterMode;
     use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
     use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::JoinRuntimeFilterPacket;
@@ -699,5 +867,412 @@ mod tests {
         println!(
             "✓ Large inlist filter test (1024 elements) passed - balanced binary tree working correctly"
         );
+    }
+
+    /// The construction `build_inlist_filter` used before reusing `eq` resolutions: type check
+    /// `or_filters(eq(probe_key, v1), ..., eq(probe_key, vn))` as one raw expression.
+    fn build_inlist_filter_reference(
+        inlist: Column,
+        probe_key: &Expr<String>,
+    ) -> Result<(Expr<String>, usize)> {
+        let inlist_value_count = inlist.len();
+        if inlist.len() == 0 {
+            return Ok((
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::Boolean(false),
+                    data_type: DataType::Boolean,
+                }),
+                0,
+            ));
+        }
+        let probe_key = resolve_probe_column_ref(probe_key);
+        let probe_data_type = probe_key.data_type.clone();
+        let raw_probe_key = RawExpr::ColumnRef {
+            span: probe_key.span,
+            id: probe_key.id.to_string(),
+            data_type: probe_key.data_type.clone(),
+            display_name: probe_key.display_name.clone(),
+        };
+
+        let eq_exprs: Vec<RawExpr<String>> = inlist
+            .iter()
+            .map(|scalar_ref| RawExpr::FunctionCall {
+                span: None,
+                name: "eq".to_string(),
+                params: vec![],
+                args: vec![raw_probe_key.clone(), RawExpr::Constant {
+                    span: None,
+                    scalar: scalar_ref.to_owned(),
+                    data_type: Some(probe_data_type.clone()),
+                }],
+            })
+            .collect();
+
+        let or_filters_expr = if eq_exprs.len() == 1 {
+            eq_exprs[0].clone()
+        } else {
+            RawExpr::FunctionCall {
+                span: None,
+                name: "or_filters".to_string(),
+                params: vec![],
+                args: eq_exprs,
+            }
+        };
+
+        let expr = type_check::check(&or_filters_expr, &BUILTIN_FUNCTIONS)?;
+        Ok((expr, inlist_value_count))
+    }
+
+    fn probe_column(data_type: DataType) -> Expr<String> {
+        Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "probe".to_string(),
+            data_type,
+            display_name: "probe".to_string(),
+        })
+    }
+
+    fn column_of(data_type: &DataType, values: &[Scalar]) -> Column {
+        let mut builder = ColumnBuilder::with_capacity(data_type, values.len());
+        for value in values {
+            builder.push(value.as_ref());
+        }
+        builder.build()
+    }
+
+    fn assert_matches_reference(inlist: Column, probe_type: DataType) {
+        let probe_key = probe_column(probe_type.clone());
+        let context = format!(
+            "build {} ({} values), probe {probe_type}",
+            inlist.data_type(),
+            inlist.len()
+        );
+        let expected = build_inlist_filter_reference(inlist.clone(), &probe_key);
+        let actual = build_inlist_filter(inlist, &probe_key);
+        match (expected, actual) {
+            (Ok((expected, expected_count)), Ok((actual, actual_count))) => {
+                assert_eq!(expected_count, actual_count, "{context}");
+                assert_eq!(expected, actual, "{context}");
+                assert_eq!(expected.sql_display(), actual.sql_display(), "{context}");
+                assert_eq!(format!("{expected:?}"), format!("{actual:?}"), "{context}");
+            }
+            (Err(expected), Err(actual)) => {
+                assert_eq!(expected.code(), actual.code(), "{context}");
+                assert_eq!(expected.message(), actual.message(), "{context}");
+            }
+            (expected, actual) => panic!(
+                "{context}: reference {:?}, actual {:?}",
+                expected.map(|(e, _)| e.sql_display()),
+                actual.map(|(e, _)| e.sql_display())
+            ),
+        }
+    }
+
+    /// Fixed-seed linear congruential generator, so failures are reproducible.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    const INTEGER_TYPES: [NumberDataType; 8] = [
+        NumberDataType::Int8,
+        NumberDataType::Int16,
+        NumberDataType::Int32,
+        NumberDataType::Int64,
+        NumberDataType::UInt8,
+        NumberDataType::UInt16,
+        NumberDataType::UInt32,
+        NumberDataType::UInt64,
+    ];
+
+    const DECIMAL_SIZES: [(u8, u8); 8] = [
+        (5, 2),
+        (18, 0),
+        (18, 6),
+        (20, 8),
+        (38, 0),
+        (38, 18),
+        (39, 4),
+        (76, 38),
+    ];
+
+    fn scalar_types() -> Vec<DataType> {
+        let mut types: Vec<DataType> = INTEGER_TYPES
+            .iter()
+            .map(|ty| DataType::Number(*ty))
+            .collect();
+        types.push(DataType::Number(NumberDataType::Float32));
+        types.push(DataType::Number(NumberDataType::Float64));
+        types.push(DataType::String);
+        for (precision, scale) in DECIMAL_SIZES {
+            types.push(DataType::Decimal(DecimalSize::new_unchecked(
+                precision, scale,
+            )));
+        }
+        types.push(DataType::Date);
+        types.push(DataType::Timestamp);
+        types.push(DataType::Boolean);
+        types
+    }
+
+    /// Boundary values of every integer type, so build values hit the edges of narrower probe
+    /// types and the values just outside them.
+    fn integer_edges() -> Vec<i128> {
+        let mut edges = vec![0, 1, -1, 2, -2, 100, -100];
+        for (min, max) in [
+            (i8::MIN as i128, i8::MAX as i128),
+            (i16::MIN as i128, i16::MAX as i128),
+            (i32::MIN as i128, i32::MAX as i128),
+            (i64::MIN as i128, i64::MAX as i128),
+            (0, u8::MAX as i128),
+            (0, u16::MAX as i128),
+            (0, u32::MAX as i128),
+            (0, u64::MAX as i128),
+        ] {
+            edges.extend([min, min - 1, min + 1, max, max - 1, max + 1]);
+        }
+        edges
+    }
+
+    fn integer_scalar(ty: NumberDataType, value: i128) -> Option<Scalar> {
+        let number = match ty {
+            NumberDataType::Int8 => NumberScalar::Int8(i8::try_from(value).ok()?),
+            NumberDataType::Int16 => NumberScalar::Int16(i16::try_from(value).ok()?),
+            NumberDataType::Int32 => NumberScalar::Int32(i32::try_from(value).ok()?),
+            NumberDataType::Int64 => NumberScalar::Int64(i64::try_from(value).ok()?),
+            NumberDataType::UInt8 => NumberScalar::UInt8(u8::try_from(value).ok()?),
+            NumberDataType::UInt16 => NumberScalar::UInt16(u16::try_from(value).ok()?),
+            NumberDataType::UInt32 => NumberScalar::UInt32(u32::try_from(value).ok()?),
+            NumberDataType::UInt64 => NumberScalar::UInt64(u64::try_from(value).ok()?),
+            _ => return None,
+        };
+        Some(Scalar::Number(number))
+    }
+
+    fn random_scalar(ty: &DataType, rng: &mut Lcg) -> Scalar {
+        match ty {
+            DataType::Number(NumberDataType::Float32) => {
+                let values = [0.0f32, -0.0, 1.5, -2.25, f32::MAX, f32::MIN, f32::NAN];
+                let value = match rng.below(3) {
+                    0 => values[rng.below(values.len() as u64) as usize],
+                    _ => (rng.next() as i64 % 1_000_000) as f32 / 7.0,
+                };
+                Scalar::Number(NumberScalar::Float32(F32::from(value)))
+            }
+            DataType::Number(NumberDataType::Float64) => {
+                let values = [0.0f64, -0.0, 1.5, -2.25, f64::MAX, f64::MIN, f64::NAN];
+                let value = match rng.below(3) {
+                    0 => values[rng.below(values.len() as u64) as usize],
+                    _ => (rng.next() as i64 % 1_000_000_000) as f64 / 7.0,
+                };
+                Scalar::Number(NumberScalar::Float64(F64::from(value)))
+            }
+            DataType::Number(number) => loop {
+                let value = match rng.below(3) {
+                    0 => {
+                        let edges = integer_edges();
+                        edges[rng.below(edges.len() as u64) as usize]
+                    }
+                    1 => rng.below(1000) as i128 - 500,
+                    _ => (rng.next() as i64) as i128 * if rng.below(2) == 0 { 1 } else { -1 },
+                };
+                if let Some(scalar) = integer_scalar(*number, value) {
+                    break scalar;
+                }
+            },
+            DataType::String => {
+                let len = rng.below(24) as usize;
+                Scalar::String(
+                    (0..len)
+                        .map(|_| (b'a' + rng.below(26) as u8) as char)
+                        .collect(),
+                )
+            }
+            DataType::Decimal(size) => {
+                let bound = 10i128.pow(size.precision().min(38) as u32);
+                let value = (rng.next() as i128 * rng.next() as i128) % bound
+                    * if rng.below(2) == 0 { 1 } else { -1 };
+                let decimal = if size.precision() <= 18 {
+                    DecimalScalar::Decimal64(
+                        value as i64 % 10i64.pow(size.precision() as u32),
+                        *size,
+                    )
+                } else if size.precision() <= 38 {
+                    DecimalScalar::Decimal128(value, *size)
+                } else {
+                    DecimalScalar::Decimal256(i256::from(value), *size)
+                };
+                Scalar::Decimal(decimal)
+            }
+            DataType::Date => Scalar::Date(rng.below(200_000) as i32 - 100_000),
+            DataType::Timestamp => {
+                Scalar::Timestamp((rng.below(2_000_000_000_000_000) as i64) - 1_000_000_000_000_000)
+            }
+            DataType::Boolean => Scalar::Boolean(rng.below(2) == 0),
+            _ => unreachable!("unsupported test type {ty}"),
+        }
+    }
+
+    fn random_values(ty: &DataType, len: usize, rng: &mut Lcg) -> Vec<Scalar> {
+        (0..len).map(|_| random_scalar(ty, rng)).collect()
+    }
+
+    #[test]
+    fn test_build_inlist_filter_matches_reference_for_each_type() {
+        let mut rng = Lcg(0x5eed_0001);
+        for ty in scalar_types() {
+            let lens: &[usize] = match ty {
+                DataType::Number(NumberDataType::Int32 | NumberDataType::Int64)
+                | DataType::String => &[1, 2, 300, 1023, 1024],
+                _ => &[1, 2, 37],
+            };
+            for &len in lens {
+                let values = random_values(&ty, len, &mut rng);
+                for probe_type in [ty.clone(), ty.wrap_nullable()] {
+                    assert_matches_reference(column_of(&ty, &values), probe_type);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_inlist_filter_matches_reference_for_mixed_integer_types() {
+        // Build and probe keys of different integer widths and signedness, with values outside
+        // the probe type so that narrowing the constant both succeeds and fails in one list.
+        let mut rng = Lcg(0x5eed_0002);
+        let edges = integer_edges();
+        for build in INTEGER_TYPES {
+            let build_type = DataType::Number(build);
+            let mut values: Vec<Scalar> = edges
+                .iter()
+                .filter_map(|value| integer_scalar(build, *value))
+                .collect();
+            values.extend(random_values(&build_type, 20, &mut rng));
+            for probe in INTEGER_TYPES {
+                let probe_type = DataType::Number(probe);
+                assert_matches_reference(column_of(&build_type, &values), probe_type.clone());
+                assert_matches_reference(
+                    column_of(&build_type, &values),
+                    probe_type.wrap_nullable(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_inlist_filter_matches_reference_randomized() {
+        let mut rng = Lcg(0x5eed_0003);
+        let types = scalar_types();
+        for _ in 0..300 {
+            let build_type = types[rng.below(types.len() as u64) as usize].clone();
+            let probe_type = match &build_type {
+                DataType::Number(number) if INTEGER_TYPES.contains(number) => {
+                    DataType::Number(INTEGER_TYPES[rng.below(8) as usize])
+                }
+                DataType::Decimal(_) => {
+                    let (precision, scale) = DECIMAL_SIZES[rng.below(8) as usize];
+                    DataType::Decimal(DecimalSize::new_unchecked(precision, scale))
+                }
+                _ => build_type.clone(),
+            };
+            let probe_type = if rng.below(2) == 0 {
+                probe_type.wrap_nullable()
+            } else {
+                probe_type
+            };
+            let len = 1 + rng.below(64) as usize;
+            let values = random_values(&build_type, len, &mut rng);
+            assert_matches_reference(column_of(&build_type, &values), probe_type);
+        }
+    }
+
+    #[test]
+    fn test_build_inlist_filter_matches_reference_with_nulls() {
+        // The inlist column is built from non-nullable build keys, but check that NULL values
+        // would still produce the same expression.
+        let mut rng = Lcg(0x5eed_0004);
+        for ty in [
+            DataType::Number(NumberDataType::Int32),
+            DataType::Number(NumberDataType::UInt8),
+            DataType::String,
+            DataType::Decimal(DecimalSize::new_unchecked(38, 18)),
+        ] {
+            let nullable = ty.wrap_nullable();
+            let mut values = random_values(&ty, 10, &mut rng);
+            values.insert(3, Scalar::Null);
+            values.push(Scalar::Null);
+            assert_matches_reference(column_of(&nullable, &values), nullable.clone());
+            if matches!(ty, DataType::Number(_)) {
+                assert_matches_reference(
+                    column_of(&nullable, &values),
+                    DataType::Number(NumberDataType::Int16).wrap_nullable(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_check_inlist_eq_falls_back_when_resolution_cannot_be_replayed() {
+        let probe = probe_column(DataType::Number(NumberDataType::Int16));
+        let args_of = |value: i64| {
+            vec![
+                probe.clone(),
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Int64(value)),
+                    data_type: DataType::Number(NumberDataType::Int64),
+                }),
+            ]
+        };
+        let full_check = |args: &[Expr<String>]| {
+            type_check::check_function(None, "eq", &[], args, &BUILTIN_FUNCTIONS).unwrap()
+        };
+
+        // eq(Int16, Int64) casts the probe column, which is replayed with a new constant.
+        let first = args_of(1);
+        let mut resolved = vec![ResolvedEq::new(
+            first.iter().map(|arg| arg.data_type().clone()).collect(),
+            &first,
+            &full_check(&first),
+        )];
+        assert!(resolved[0].rewrites.is_some());
+        let second = args_of(70000);
+        assert_eq!(
+            check_inlist_eq(&mut resolved, &second).unwrap(),
+            full_check(&second)
+        );
+        assert_eq!(resolved.len(), 1);
+
+        // A resolution whose shape is not a plain rewrite of its arguments is never replayed;
+        // every value with these argument types is then checked in full.
+        let unexpected = Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Boolean(true),
+            data_type: DataType::Boolean,
+        });
+        let mut resolved = vec![ResolvedEq::new(
+            first.iter().map(|arg| arg.data_type().clone()).collect(),
+            &first,
+            &unexpected,
+        )];
+        assert!(resolved[0].rewrites.is_none());
+        assert!(resolved[0].rebuild(&second).is_none());
+        assert_eq!(
+            check_inlist_eq(&mut resolved, &second).unwrap(),
+            full_check(&second)
+        );
+        assert_eq!(resolved.len(), 1);
     }
 }
