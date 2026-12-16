@@ -94,7 +94,7 @@ impl Binder {
             if cte.user_specified_materialized {
                 self.m_cte_to_temp_table(cte, idx, with.clone())?;
             }
-            bind_context.cte_context.cte_map.insert(cte_name, cte_info);
+            Arc::make_mut(&mut bind_context.cte_context.cte_map).insert(cte_name, cte_info);
         }
 
         Ok(())
@@ -192,7 +192,7 @@ impl Binder {
         cte_map: &IndexMap<String, CteInfo>,
         query: &Query,
     ) -> Result<(SExpr, BindContext)> {
-        let mut prev_cte_map = Box::new(IndexMap::new());
+        let mut prev_cte_map = IndexMap::new();
         for (name, cte_info) in cte_map.iter() {
             if name == cte_name {
                 break;
@@ -202,7 +202,7 @@ impl Binder {
         let mut cte_bind_context = BindContext {
             cte_context: CteContext {
                 cte_name: Some(cte_name.to_string()),
-                cte_map: prev_cte_map,
+                cte_map: Arc::new(prev_cte_map),
             },
             ..Default::default()
         };
