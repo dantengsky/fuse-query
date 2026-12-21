@@ -25,6 +25,7 @@ use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
 use databend_common_base::runtime::spawn;
+use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
@@ -59,6 +60,7 @@ use crate::clusters::ClusterDiscovery;
 use crate::history_tables::alter_table::get_alter_table_sql;
 use crate::history_tables::alter_table::get_log_table;
 use crate::history_tables::alter_table::should_reset;
+use crate::history_tables::catch_up::CatchUpWindow;
 use crate::history_tables::error_handling::RetryBackoff;
 use crate::history_tables::external::ExternalStorageConnection;
 use crate::history_tables::external::get_external_storage_connection;
@@ -68,6 +70,7 @@ use crate::interpreters::InterpreterFactory;
 use crate::sessions::BuildInfoRef;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextLicense;
+use crate::sessions::TableContextTableAccess;
 
 const DEAD_IN_SECS: u64 = 60;
 
@@ -269,6 +272,15 @@ impl GlobalHistoryLog {
             };
             self.execute_sql(&create_table).await?;
 
+            // Failing to alter an existing view would also stop the log collection of this node.
+            if !self.is_history_table(&table.name).await? {
+                warn!(
+                    "system_history.{} is not a FUSE table, skip altering it",
+                    table.name
+                );
+                continue;
+            }
+
             let get_alter_sql =
                 get_alter_table_sql(self.create_context().await?, &create_table, &table.name)
                     .await?;
@@ -296,49 +308,78 @@ impl GlobalHistoryLog {
         Ok(())
     }
 
-    pub async fn transform(&self, table: &HistoryTable, meta_key: &str) -> Result<()> {
+    /// Whether `system_history.{table_name}` is a FUSE table, e.g. not a view a user created.
+    async fn is_history_table(&self, table_name: &str) -> Result<bool> {
+        let context = self.create_context().await?;
+        let mut payload = ThreadTracker::new_tracking_payload();
+        payload.capture_log_settings = Some(CaptureLogSettings::capture_off());
+        let table = payload
+            .tracking(context.get_table(CATALOG_DEFAULT, "system_history", table_name))
+            .await?;
+        Ok(table.get_table_info().engine() == "FUSE")
+    }
+
+    async fn transform(
+        &self,
+        table: &HistoryTable,
+        meta_key: &str,
+        window: &mut CatchUpWindow,
+    ) -> Result<bool> {
         // stage operator need to update when the params changed
         // this will happen when another node has updated the configuration
         if table.name == "log_history" {
             self.update_operator(false).await?;
         }
 
-        let mut batch_number_end = 0;
+        let batch_number_key = format!("{}/{}/batch_number", meta_key, table.name);
         let batch_number_begin = self
             .meta_handle
-            .get_u64_from_meta(&format!("{}/{}/batch_number", meta_key, table.name))
+            .get_u64_from_meta(&batch_number_key)
             .await?
             .unwrap_or(0);
-        let sql = if table.name == "log_history" {
-            table.assemble_log_history_transform(&self.stage_name, batch_number_begin)
-        } else {
-            batch_number_end = self
-                .meta_handle
-                .get_u64_from_meta(&format!("{}/{}/batch_number", meta_key, "log_history"))
-                .await?
-                .unwrap_or(0);
-            if batch_number_begin >= batch_number_end {
-                return Ok(());
-            }
-            table.assemble_normal_transform(batch_number_begin, batch_number_end)
-        };
-        self.execute_sql(&sql).await?;
         if table.name == "log_history" {
+            let sql = table.assemble_log_history_transform(&self.stage_name, batch_number_begin);
+            self.execute_sql(&sql).await?;
             self.meta_handle
-                .set_u64_to_meta(
-                    &format!("{}/{}/batch_number", meta_key, table.name),
-                    batch_number_begin + 1,
-                )
+                .set_u64_to_meta(&batch_number_key, batch_number_begin + 1)
                 .await?;
-        } else {
-            self.meta_handle
-                .set_u64_to_meta(
-                    &format!("{}/{}/batch_number", meta_key, table.name),
-                    batch_number_end,
-                )
-                .await?;
+            return Ok(false);
         }
-        Ok(())
+
+        let batch_number_head = self
+            .meta_handle
+            .get_u64_from_meta(&self.log_history_batch_number_key())
+            .await?
+            .unwrap_or(0);
+        if batch_number_begin >= batch_number_head {
+            return Ok(false);
+        }
+        let batch_number_end = window.end(batch_number_begin, batch_number_head);
+        let batches = batch_number_end - batch_number_begin;
+        let sql = table.assemble_normal_transform(batch_number_begin, batch_number_end);
+        if let Err(e) = self.execute_sql(&sql).await {
+            window.on_failure(batches);
+            warn!(
+                "{} log transform of batches [{}, {}) failed, {} batches behind",
+                table.name,
+                batch_number_begin,
+                batch_number_end,
+                batch_number_head - batch_number_begin
+            );
+            return Err(e);
+        }
+        window.on_success(batches);
+        self.meta_handle
+            .set_u64_to_meta(&batch_number_key, batch_number_end)
+            .await?;
+        Ok(batch_number_end < batch_number_head)
+    }
+
+    fn log_history_batch_number_key(&self) -> String {
+        format!(
+            "{}/history_log_transform/log_history/batch_number",
+            self.tenant_id
+        )
     }
 
     pub async fn update_operator(&self, force: bool) -> Result<()> {
@@ -397,6 +438,7 @@ impl GlobalHistoryLog {
 
     async fn run_table_transform_loop(&self, table: Arc<HistoryTable>, meta_key: String) {
         let mut backoff = RetryBackoff::default();
+        let mut window = CatchUpWindow::default();
         loop {
             // 1. Acquire heartbeat
             let heartbeat_key = format!("{}/{}", meta_key, table.name);
@@ -435,11 +477,13 @@ impl GlobalHistoryLog {
                     info!("{} lost heartbeat, releasing and retrying", table.name);
                     break;
                 }
-                match self.transform(&table, &meta_key).await {
-                    Ok(()) => {
+                match self.transform(&table, &meta_key, &mut window).await {
+                    Ok(has_more) => {
                         backoff.reset();
                         transform_cnt += 1;
-                        sleep(self.transform_sleep_duration()).await;
+                        if !has_more {
+                            sleep(self.transform_sleep_duration()).await;
+                        }
                         // Release heartbeat periodically to allow other nodes in the cluster
                         // to take over and ensure even task distribution across the cluster.
                         // Errors keep the heartbeat so retry backoff is not reset by a handover.
@@ -538,4 +582,110 @@ pub async fn setup_operator(params: &Option<StorageParams>) -> Result<()> {
     };
     GlobalLogger::instance().set_operator(op).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use databend_common_base::runtime::Runtime;
+    use databend_common_config::GlobalConfig;
+    use databend_common_exception::Result;
+    use databend_common_meta_store::MetaStore;
+    use databend_common_tracing::HistoryTableConfig;
+    use databend_common_tracing::init_history_tables;
+    use databend_common_version::BUILD_INFO;
+    use databend_meta_runtime::DatabendRuntime;
+    use parking_lot::Mutex;
+
+    use super::GlobalHistoryLog;
+    use crate::history_tables::catch_up::CatchUpWindow;
+    use crate::history_tables::meta::HistoryMetaHandle;
+    use crate::test_kits::TestFixture;
+
+    async fn history_log(tenant_id: &str) -> Result<(GlobalHistoryLog, MetaStore)> {
+        let store = MetaStore::new_local_testing::<DatabendRuntime>().await;
+        // log_history and a table transformed from it.
+        let mut history_config = GlobalConfig::instance().log.history.clone();
+        history_config.on = true;
+        history_config.log_only = false;
+        if !history_config
+            .tables
+            .iter()
+            .any(|t| t.table_name == "query_history")
+        {
+            history_config.tables.push(HistoryTableConfig {
+                table_name: "query_history".to_string(),
+                retention: 168,
+                invisible: false,
+            });
+        }
+        let history_log = GlobalHistoryLog {
+            meta_handle: HistoryMetaHandle::new(store.inner().clone(), "node".to_string()),
+            interval: 1,
+            tenant_id: tenant_id.to_string(),
+            stage_name: "history_stage".to_string(),
+            initialized: AtomicBool::new(true),
+            retention_interval: 1,
+            tables: init_history_tables(&history_config)?,
+            connection: None,
+            current_params: Mutex::new(None),
+            version: &BUILD_INFO,
+            _runtime: Arc::new(Runtime::with_worker_threads(1, None)?),
+        };
+        Ok((history_log, store))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_transform_loads_backlog_in_steps() -> Result<()> {
+        let fixture = TestFixture::setup().await?;
+        let tenant = fixture.default_tenant();
+        let (history_log, _store) = history_log(tenant.tenant_name()).await?;
+        history_log.prepare().await?;
+
+        let table = history_log
+            .tables
+            .iter()
+            .find(|t| t.name == "query_history")
+            .unwrap();
+        let meta_key = format!("{}/history_log_transform", history_log.tenant_id);
+        let checkpoint_key = format!("{meta_key}/query_history/batch_number");
+        let meta = &history_log.meta_handle;
+        meta.set_u64_to_meta(&history_log.log_history_batch_number_key(), 1000)
+            .await?;
+
+        let mut window = CatchUpWindow::default();
+        for (has_more, checkpoint) in [(true, 512), (false, 1000), (false, 1000)] {
+            assert_eq!(
+                history_log.transform(table, &meta_key, &mut window).await?,
+                has_more
+            );
+            assert_eq!(
+                meta.get_u64_from_meta(&checkpoint_key).await?,
+                Some(checkpoint)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_prepare_leaves_views_alone() -> Result<()> {
+        let fixture = TestFixture::setup().await?;
+        let tenant = fixture.default_tenant();
+        let (history_log, _store) = history_log(tenant.tenant_name()).await?;
+        history_log.prepare().await?;
+
+        history_log
+            .execute_sql("DROP TABLE system_history.query_history")
+            .await?;
+        history_log
+            .execute_sql("CREATE VIEW system_history.query_history AS SELECT 'q' AS query_id")
+            .await?;
+        history_log.prepare().await?;
+
+        assert!(!history_log.is_history_table("query_history").await?);
+        assert!(history_log.is_history_table("log_history").await?);
+        Ok(())
+    }
 }
